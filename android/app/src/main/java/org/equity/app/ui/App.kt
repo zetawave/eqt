@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Chat
+import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.DrawerValue
@@ -42,6 +43,7 @@ import org.equity.app.Phase
 enum class Tab(val label: Int, val icon: ImageVector) {
     Chat(R.string.chat, Icons.AutoMirrored.Outlined.Chat),
     Models(R.string.models, Icons.Outlined.Inventory2),
+    Devices(R.string.devices, Icons.Outlined.Devices),
     Settings(R.string.settings, Icons.Outlined.Tune),
 }
 
@@ -51,6 +53,8 @@ fun EquityApp() {
     val engine by EngineController.state.collectAsStateWithLifecycle()
     val chats by ChatStore.state.collectAsStateWithLifecycle()
     val requested by AppNavigation.openChat.collectAsStateWithLifecycle()
+    val devicesRequested by AppNavigation.openDevices.collectAsStateWithLifecycle()
+    val pairRequested by AppNavigation.pairUri.collectAsStateWithLifecycle()
     var tab by rememberSaveable {
         mutableStateOf(if (engine.phase == Phase.Empty && chats.summaries.isEmpty()) Tab.Models else Tab.Chat)
     }
@@ -66,6 +70,13 @@ fun EquityApp() {
     // A finished load lands in the conversation.
     LaunchedEffect(engine.phase, engine.modelId) {
         if (engine.phase == Phase.Ready && engine.generation == null && tab == Tab.Models) tab = Tab.Chat
+    }
+    LaunchedEffect(pairRequested) { if (pairRequested != null) tab = Tab.Devices }
+    LaunchedEffect(devicesRequested) {
+        if (devicesRequested) {
+            tab = Tab.Devices
+            AppNavigation.openDevices.value = false
+        }
     }
     // A notification tap opens the chat whose answer it reports.
     LaunchedEffect(requested) {
@@ -123,7 +134,8 @@ fun EquityApp() {
                 when (tab) {
                     Tab.Chat -> ChatScreen(engine, chats, onOpenModels = { tab = Tab.Models },
                         onOpenChats = { scope.launch { drawer.open() } })
-                    Tab.Models -> ModelsScreen(engine, onOpenChat = { tab = Tab.Chat })
+                    Tab.Models -> ModelsScreen(engine, onOpenChat = { tab = Tab.Chat }, onOpenDevices = { tab = Tab.Devices })
+                    Tab.Devices -> DevicesScreen(engine)
                     Tab.Settings -> SettingsScreen(engine)
                 }
             }

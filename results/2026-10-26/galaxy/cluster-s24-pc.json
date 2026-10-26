@@ -1,0 +1,69 @@
+{
+  "date": "2026-10-26",
+  "measurement_kind": "short device run: Galaxy S24+ (Exynos 2400) coordinator CLI as the app user, PC node (i7-11370H, 4 threads, Windows, model on NVMe) over USB (adb reverse); not sustained",
+  "model_sha256": "f26a5e679710fb4cd048f481ff082d9af9c79fbd640d1867ef58c425518659d7",
+  "request": "configs/cluster-flash-next-request.json (D032 tuning, 1,792 MiB cache on the phone, 4k context, batch 512, 64 tokens, greedy, natural EOS)",
+  "windows": {
+    "phone": [
+      0,
+      33
+    ],
+    "pc": [
+      33,
+      48
+    ]
+  },
+  "pc_node": {
+    "expert_cache_mib": 1764,
+    "available_memory_note": "about 4 GB available on the PC (browser and editor running)",
+    "direct_io": false
+  },
+  "link": {
+    "endpoint": {
+      "host": "127.0.0.1",
+      "kind": "usb"
+    },
+    "connect_rtt_ms": 0.896055,
+    "decode_link_ms_per_token": 4.1277469206349435
+  },
+  "phone_alone_same_session": {
+    "decode_tokens_per_second": 2.324696916848524,
+    "generated_tokens": 64
+  },
+  "cluster": {
+    "decode_tokens_per_second": 2.138583999811044,
+    "generated_tokens": 64,
+    "pc_compute_ms_per_token": 177.27405555555555,
+    "pc_ms_per_layer": 11.818270370370369,
+    "pc_round_trip_ms_per_token": 182.5652548571429,
+    "phone_ms_per_token_estimate": 292.4560751269841
+  },
+  "agreement": {
+    "token_ids_equal": false,
+    "tokens_compared": 64,
+    "first_divergence": 54,
+    "reference_decode_tps": 2.324696916848524,
+    "cluster_decode_tps": 2.138583999811044
+  },
+  "app_observation": {
+    "answer_stats": "2.2 tok/s, 61 tokens, first token 9.0 s, 2 devices (windows 0-34 phone, 35-47 PC, 1,886 MiB PC cache)",
+    "devices_screen_verdict": "layers 35-47, 169 ms per token, 4 ms link; about 64 ms per token slower than this phone; excluded next time"
+  },
+  "interpretation": "The PC's CPU path (11.8 ms per layer with a 1.8 GiB cache) is slower per layer than the phone (about 8.6 ms), so this split slows decoding by about 8%. Token IDs match the phone alone for 54 of 64 tokens; then x86 and ARM rounding flip a near tie, as between any two builds. Not a sustained or energy result.",
+  "artifacts": {
+    "eqt-bench": "a9301c9e517dd12420cfc74697cfbabb92904dfe4c026a03ed3dbbe0691fd2cb",
+    "libeqt_jni.so": "4a0630e7b019b0f5cee0196a91c5e7c09048d3db29527debef883816116b58fa",
+    "libggml-base.so": "a440db9bbbaccc93b7af75eded0c502f57e8cd174a47ed4a0fcf6f897673d66d",
+    "libggml-cpu-android_armv8.0_1.so": "4c52962d437e324aae409dcf6810dc24a482861ce14d343182209fc614cfb139",
+    "libggml-cpu-android_armv8.2_1.so": "abb2bd27feb9191189ea93e8d3b0674873db076ea595f98115a716758046e744",
+    "libggml-cpu-android_armv8.2_2.so": "ab24c54f2eafea937a5a53166ae8186b66a5289047080e99fceb3bead3dbdce1",
+    "libggml-cpu-android_armv8.6_1.so": "0f5a80c95957126f819fcda68cd690e618373c6772d8af13dca730c3911347b0",
+    "libggml-cpu-android_armv9.0_1.so": "dd2ddd7523e36f050b94a22da54122df63379248ec7671d6bfffa900fb138b84",
+    "libggml-cpu-android_armv9.2_1.so": "247ce4f1f4611f50a515327926bdb1ada6b30235b6cae0db000f795a3b93c6d1",
+    "libggml-cpu-android_armv9.2_2.so": "ae664e524b45725415496c71f0c7e4e735bd762b4559b34e45d92942efcd5ed2",
+    "libggml.so": "c2117b633ca3056ced51333eace76c074808b20221c70b9c51ce4376e37968b0",
+    "libllama.so": "02226b8eef54821fef332cdb6fda3a8ccda80df13297de1ceecb77a1f3cc5326",
+    "libmtmd.so": "41caa48a929689d23dc360f99aac4b62134dc7e418ddd024ab84a2b27376131e",
+    "libc++_shared.so": "ab4e6c71b96b851de45a8a9bd86369e7dbc2130a44b3b4520564be94847910f2"
+  }
+}

@@ -1,0 +1,277 @@
+{
+  "outcomes": [
+    {
+      "case": "resident/two_stages",
+      "windows": [
+        [
+          0,
+          2
+        ],
+        [
+          2,
+          8
+        ]
+      ],
+      "streamed_window": null,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    },
+    {
+      "case": "resident/ple_in_the_middle",
+      "windows": [
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          5
+        ],
+        [
+          5,
+          8
+        ]
+      ],
+      "streamed_window": null,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    },
+    {
+      "case": "resident/one_layer_stages",
+      "windows": [
+        [
+          0,
+          5
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          6,
+          7
+        ],
+        [
+          7,
+          8
+        ]
+      ],
+      "streamed_window": null,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    },
+    {
+      "case": "streamed/two_stages/window0",
+      "windows": [
+        [
+          0,
+          2
+        ],
+        [
+          2,
+          8
+        ]
+      ],
+      "streamed_window": 0,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    },
+    {
+      "case": "streamed/two_stages/window1",
+      "windows": [
+        [
+          0,
+          2
+        ],
+        [
+          2,
+          8
+        ]
+      ],
+      "streamed_window": 1,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    },
+    {
+      "case": "streamed/ple_in_the_middle/window0",
+      "windows": [
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          5
+        ],
+        [
+          5,
+          8
+        ]
+      ],
+      "streamed_window": 0,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    },
+    {
+      "case": "streamed/ple_in_the_middle/window1",
+      "windows": [
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          5
+        ],
+        [
+          5,
+          8
+        ]
+      ],
+      "streamed_window": 1,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    },
+    {
+      "case": "streamed/ple_in_the_middle/window2",
+      "windows": [
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          5
+        ],
+        [
+          5,
+          8
+        ]
+      ],
+      "streamed_window": 2,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    },
+    {
+      "case": "streamed/one_layer_stages/window0",
+      "windows": [
+        [
+          0,
+          5
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          6,
+          7
+        ],
+        [
+          7,
+          8
+        ]
+      ],
+      "streamed_window": 0,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    },
+    {
+      "case": "streamed/one_layer_stages/window1",
+      "windows": [
+        [
+          0,
+          5
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          6,
+          7
+        ],
+        [
+          7,
+          8
+        ]
+      ],
+      "streamed_window": 1,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    },
+    {
+      "case": "streamed/one_layer_stages/window2",
+      "windows": [
+        [
+          0,
+          5
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          6,
+          7
+        ],
+        [
+          7,
+          8
+        ]
+      ],
+      "streamed_window": 2,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    },
+    {
+      "case": "streamed/one_layer_stages/window3",
+      "windows": [
+        [
+          0,
+          5
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          6,
+          7
+        ],
+        [
+          7,
+          8
+        ]
+      ],
+      "streamed_window": 3,
+      "generated_tokens": 24,
+      "conversation_reused_tokens": 0,
+      "bitwise_equal": true,
+      "passed": true
+    }
+  ],
+  "scope": "Layer windows in one process against the whole model, resident and with one streamed window at a time: greedy logits (SHA-256 per position) and tokens, prefix reuse, cancellation recovery and seeded sampling; no network"
+}

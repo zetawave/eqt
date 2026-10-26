@@ -1,0 +1,49 @@
+{
+  "date": "2026-10-26",
+  "measurement_kind": "local functional check on the x86 host (eqt-node and eqt-bench over TCP on this PC); not a phone result",
+  "fixture": "models/eqt-tiny-qwen4exp.gguf",
+  "fixture_sha256": "1fc9202f084ea152266578a287e819966f9554276d0c7ea811567dd933751f8e",
+  "request": "configs/smoke-request.json with max_tokens 24, greedy, diagnostic_logits_hash",
+  "windows": {
+    "coordinator": [
+      0,
+      2
+    ],
+    "node": [
+      2,
+      8
+    ]
+  },
+  "binaries": {
+    "eqt-bench.exe": "a4f76f47c526d7ddd7372c33e80d9bb5505ace876a5e27f4871212e649428acf",
+    "eqt-node.exe": "4cdf17e8b0a57b338daaaf2e7bfb47ef5bcc65c50b66d9d7f82849c8fa7fd0b4"
+  },
+  "runs": [
+    {
+      "case": "first pairing (one-time secret)",
+      "token_ids_equal": true,
+      "logit_hashes_equal": true,
+      "tokens": 24
+    },
+    {
+      "case": "paired session, window kept loaded on the node",
+      "token_ids_equal": true,
+      "logit_hashes_equal": true,
+      "node_answer": {
+        "batches": 23,
+        "tokens": 23,
+        "compute_ms": 117.11170000000003,
+        "node_ms": 270.9874,
+        "queued_ms": 0.4648,
+        "stage_ms": 270.4261,
+        "round_trip_ms": 278.54889999999995,
+        "node_overhead_ms_per_batch": 6.690247826086954,
+        "link_ms_per_batch": 0.32876086956521594
+      }
+    }
+  ],
+  "notes": [
+    "Link time per decode round trip on localhost, encryption included: about 0.3 ms.",
+    "Node time outside its evaluation (about 6 ms per batch) is the diagnostic SHA-256 of 1 MB of logits plus sampling, which single-device runs pay too."
+  ]
+}

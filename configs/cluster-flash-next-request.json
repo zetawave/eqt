@@ -1,0 +1,16 @@
+{
+  "load": {"context": 4096, "batch": 512, "threads": 6, "memory_budget_mib": 8192, "mmap": false,
+           "expert_streaming": true, "expert_cache_mib": 1792, "io_threads": 16, "direct_io": true, "prefetch": true,
+           "coalesce_kib": 2048, "coalesce_gap": 1, "prefill_prefetch_mib": 0, "prefill_prefetch_min_coverage": 0.9,
+           "speculative_pool": true, "lookahead_layers": 2, "lookahead2_count": 5, "read_priority": true,
+           "prefetch_inflight": 2, "expert_pack_split": 2, "lookahead_router_q8": true},
+  "messages": [
+    {"role": "system", "content": "You are a concise assistant. Follow the requested language."},
+    {"role": "user", "content": "Rispondi in italiano: che differenza c'è tra RAM e memoria di archiviazione? Usa due frasi."}
+  ],
+  "max_tokens": 64,
+  "temperature": 0.0,
+  "seed": 42,
+  "thinking": false,
+  "ignore_eos": false
+}

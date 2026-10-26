@@ -8,6 +8,8 @@ Equity's original source is licensed under the GNU AGPLv3 (`LICENSE`), with a co
 | nlohmann JSON, vendored by the pinned llama.cpp checkout | Version in that checkout | MIT, `licenses/nlohmann-json-MIT.txt`. |
 | Vulkan-Headers (C++ Vulkan headers compiled into GGML's Vulkan backend, the GPU mode) | `vulkan-sdk-1.4.363.0`, `6802bb4733b63ed5efd3adb308a6c885ef180ea1` | Apache-2.0 OR MIT, used under MIT, `licenses/Vulkan-Headers-MIT.txt`. |
 | SPIRV-Headers (compiled into GGML's Vulkan backend) | `vulkan-sdk-1.4.363.0`, `496543121ce6419f23d6fa5d7194ba66c36212d2` | MIT-style Khronos license, `licenses/SPIRV-Headers-MIT.txt`. |
+| Monocypher (cluster link encryption: X25519, BLAKE2b, XChaCha20-Poly1305) | `4.0.3`, `ab2b16dd619ad5f6979a4fbe69cfa324a6fcc35f` | BSD 2-Clause OR CC0-1.0, used under BSD 2-Clause, `licenses/Monocypher-BSD-2-Clause.txt`. |
+| QR Code generator library by Project Nayuki (pairing QR printed by the `eqt-node` command-line node) | `v1.8.0`, `720f62bddb7226106071d4728c292cb1df519ceb` | MIT, `licenses/QR-Code-generator-MIT.txt`. |
 | Libraries vendored by llama.cpp and linked into its `mtmd` image-input library | Versions in that checkout | xxHash: BSD 2-Clause, `licenses/xxHash-BSD-2-Clause.txt`. rotate-bits: MIT, `licenses/rotate-bits-MIT.txt`. stb_image, miniaudio, SHA-1 and SHA-256: public domain (miniaudio alternatively MIT-0); their source notices remain in the checkout. |
 | Inter typeface (variable) | google/fonts `ofl/inter` | SIL Open Font License 1.1, `licenses/Inter-OFL.txt`; bundled in the APK. |
 | AndroidX (Compose BOM 2025.04.01, Activity, Lifecycle, WorkManager 2.10.0) | Versions in `android/app/build.gradle.kts` | Apache 2.0; notices retained in the dependency artifacts. |

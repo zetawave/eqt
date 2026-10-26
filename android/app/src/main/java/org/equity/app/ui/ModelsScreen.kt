@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Memory
@@ -90,6 +91,8 @@ import org.equity.app.Artifact
 import org.equity.app.Catalog
 import org.equity.app.CatalogModel
 import org.equity.app.ChatStore
+import org.equity.app.Cluster
+import org.equity.app.SettingsStore
 import org.equity.app.Downloads
 import org.equity.app.EngineController
 import org.equity.app.EngineState
@@ -100,7 +103,7 @@ import org.equity.app.SteeringSummary
 import org.equity.app.formatBytes
 
 @Composable
-fun ModelsScreen(engine: EngineState, onOpenChat: () -> Unit) {
+fun ModelsScreen(engine: EngineState, onOpenChat: () -> Unit, onOpenDevices: () -> Unit = {}) {
     val strings = LocalContext.current.resources
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -120,7 +123,7 @@ fun ModelsScreen(engine: EngineState, onOpenChat: () -> Unit) {
             }
         }
         item { DeviceCard() }
-        items(Catalog.models, key = { it.id }) { model -> ModelCard(model, engine, onOpenChat) }
+        items(Catalog.models, key = { it.id }) { model -> ModelCard(model, engine, onOpenChat, onOpenDevices) }
         // A local file is loaded (catalog models have their own card); a steering operation keeps it shown.
         if (engine.modelId == null && engine.modelName != null &&
             (engine.phase == Phase.Ready || engine.phase == Phase.Generating || engine.steeringOperation)) {
@@ -256,7 +259,7 @@ private fun Metric(icon: ImageVector, value: String, label: String, modifier: Mo
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ModelCard(model: CatalogModel, engine: EngineState, onOpenChat: () -> Unit) {
+private fun ModelCard(model: CatalogModel, engine: EngineState, onOpenChat: () -> Unit, onOpenDevices: () -> Unit) {
     val strings = LocalContext.current.resources
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
@@ -344,6 +347,7 @@ private fun ModelCard(model: CatalogModel, engine: EngineState, onOpenChat: () -
                                 style = MaterialTheme.typography.labelLarge)
                         }
                         if (model.streamed) MemoryNeed(model, shortfallOnly = true)
+                        if (model.layerWindows) LinkedDevicesLine(model, onOpenDevices)
                     }
                     else -> {
                         if (state == WorkInfo.State.FAILED) {
@@ -681,6 +685,36 @@ private fun DownloadProgress(model: Artifact, work: WorkInfo?) {
         }
     }
     Text(text, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+}
+
+/** Which linked devices a model that splits by layers would load with, or how to add one. */
+@Composable
+private fun LinkedDevicesLine(model: CatalogModel, onOpenDevices: () -> Unit) {
+    val strings = LocalContext.current.resources
+    val colors = MaterialTheme.colorScheme
+    val devices by Cluster.devices.collectAsStateWithLifecycle()
+    val settings by SettingsStore.state.collectAsStateWithLifecycle()
+    val available = rememberAvailableMemory()
+    val relief = available > 0 && (available shr 20) < EngineController.fullSpeedMemoryMiB(model)
+    val linked = remember(devices, relief) { Cluster.planned(model, relief) }
+    val slower = devices.any { device -> device.contribution?.let { it.modelId == model.id && !it.helps } == true } && linked.isEmpty()
+    val usable = linked
+    Row(Modifier.fillMaxWidth().clickable(onClick = onOpenDevices).padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Outlined.Devices, contentDescription = null, tint = if (usable.isNotEmpty() && settings.useLinkedDevices) colors.primary
+            else colors.onSurfaceVariant, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            when {
+                usable.isNotEmpty() && settings.useLinkedDevices ->
+                    strings.getString(R.string.loads_with_1_s, usable.joinToString(", ") { it.name })
+                usable.isNotEmpty() -> strings.getString(R.string.linked_devices_turned_off)
+                slower -> strings.getString(R.string.linked_devices_slower_loads_here)
+                else -> strings.getString(R.string.link_a_device_to_split_this_model)
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = if (usable.isNotEmpty() && settings.useLinkedDevices) colors.onSurface else colors.onSurfaceVariant,
+        )
+    }
 }
 
 @Composable

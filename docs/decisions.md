@@ -1013,3 +1013,48 @@ Neither is an exact optimization of the current model. Records:
 - `results/2026-10-26/host/flash-next-cache-routing-quality.json`;
 - `results/2026-10-26/galaxy/flash-next-cache-routing-speed.json`;
 - `results/2026-10-26/galaxy/gpu-dense-path-gate.json`.
+
+## D042: Linked devices — one model split by layer windows across the owner's devices — 2026-10-26
+
+**Policy.** "Offline" means no cloud: inference never reaches providers, third parties, accounts or telemetry. The
+network now carries the owner's explicit actions only: model acquisition, export, and an end-to-end encrypted link
+between devices the owner pairs by QR code, on a local network or USB. AGENTS.md records the rule.
+
+**Why layers, not experts or tokens.**
+- Single-stream decoding through a pipeline is a sum of the stages' times, not a maximum. Aggregate flash
+  bandwidth therefore adds nothing by itself: a stage reads its experts only when the router has chosen them, which
+  is during its own turn.
+- What does add up is memory: each device caches experts for fewer layers, so more of them stay in memory. Faster
+  devices also do their layers faster.
+- Splitting the experts of one layer would need 48 round trips per token, far too many for Wi-Fi. Contiguous layer
+  windows need one hop per device and 40 KiB per token (Flash-Next's four hyper-connection streams).
+
+**What was built.**
+- Patch 0008 (`llama_model_params.layer_begin/layer_end`, `qwen4exp`): a model loads only its window. The token
+  embedding comes only at layer 0, the PLE table only with its layer, the head only at the last layer; caches and
+  states cover only the window's layers.
+- `Engine` takes a `layer_window` load option, a `Pipeline` for the coordinator, and `stage_begin` / `stage_forward`
+  for nodes. The coordinator's request goes through every stage; the last one samples with the same sampler chain
+  `generate` builds.
+- `native/cluster.{h,cpp}`: X25519 pairing with a one-time secret, mutually authenticated handshake, XChaCha20-Poly1305
+  streams (Monocypher 4.0.3), a node server (one coordinator at a time, cancellation on a reader thread, windows kept
+  ten minutes for a reconnection), and a remote pipeline (parallel loads, best address by round trip, one
+  reconnection).
+- Tools: `eqt-node` (terminal QR, `--adb-reverse` for USB), `eqt-cluster-check`, `tools/cluster_device.py`.
+- App: a Devices tab (linked devices, Share this phone with its QR code, camera pairing, link pairing), a
+  `connectedDevice` foreground service for nodes, a planner and per-answer contributions. Large models load across
+  linked devices that hold the same file; a load failure falls back to this phone alone.
+
+**Exactness.**
+- On one machine the split is bitwise the whole model: 12/12 in-process cases (resident and streamed, three
+  splits, prefix reuse, cancellation, seeded sampling) and the networked path (24/24 logit hashes).
+- Between different devices, results differ by the usual kernel rounding (different CPU variants). Routing,
+  sampling, context and weights are unchanged. Token agreement is measured per run, not assumed.
+
+**Constraints found on the devices.** Android 15+ and Samsung's background freezing block an app user's network
+without a foreground service. CLI tests share that user, so they need Equity in the foreground; the node in the app
+runs as a foreground service. A locked phone cannot start sharing until its owner opens Equity.
+
+**Not decided yet.** Whether the cluster beats one device on Flash-Next: device-to-device measurements follow.
+Prompt pipelining across stages, a CUDA path for a PC node, and rediscovery after an address change are open.
+Design: [cluster.md](cluster.md).

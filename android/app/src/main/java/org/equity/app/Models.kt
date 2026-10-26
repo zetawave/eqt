@@ -120,6 +120,8 @@ data class CatalogModel(
     val stream: StreamProfile = StreamProfile(),
     /** Four-row prompt lookup measured on this artifact; other models keep plain decoding. */
     val promptLookup: Boolean = false,
+    /** The engine can split this model's layers across linked devices (layer windows, qwen4exp). */
+    val layerWindows: Boolean = false,
     val parts: List<ArtifactPart> = emptyList(),
     val headerBytes: Long = 0,
     val headerSha256: String? = null,
@@ -239,6 +241,7 @@ object Catalog {
                 tuning = mapOf("prefill_prefetch_min_coverage" to 0.9, "speculative_pool" to true,
                     "lookahead_layers" to 2, "lookahead2_count" to 5, "read_priority" to true, "prefetch_inflight" to 2,
                     "expert_pack_split" to 2, "lookahead_router_q8" to true), speedCacheMiB = 1792),
+            layerWindows = true,
             parts = listOf(
                 ArtifactPart("UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf", 10_946_624L),
                 ArtifactPart("UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00003.gguf", 49_979_779_296L),

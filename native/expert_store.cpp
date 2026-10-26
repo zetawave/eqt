@@ -38,6 +38,10 @@
 
 namespace eqt {
 namespace {
+// gpu_weights: graph nodes may live in device memory; the store then reads host copies of them.
+bool in_host_memory(const ggml_tensor *tensor) {
+    return !tensor->buffer || ggml_backend_buffer_is_host(tensor->buffer);
+}
 constexpr size_t page = 4096;
 // Lookahead covers decode steps and speculative verification batches, not prefill chunks.
 constexpr int64_t max_lookahead_rows = 8;
@@ -816,7 +820,7 @@ void ExpertStore::add_bank(ggml_tensor *tensor, uint64_t file_offset) {
     max_stride_ = std::max(max_stride_, stride);
 }
 
-void ExpertStore::add_router_tensor(ggml_tensor *tensor) {
+void ExpertStore::add_router_tensor(ggml_tensor *tensor, const void *bytes) {
     enum class Kind { router, norm, mixer_norm, mixer_down, mixer_up };
     static constexpr std::pair<const char *, Kind> suffixes[] = {
         {".ffn_gate_inp.weight", Kind::router}, {".post_attention_norm.weight", Kind::norm},
@@ -834,8 +838,17 @@ void ExpertStore::add_router_tensor(ggml_tensor *tensor) {
     const bool projection = kind == Kind::mixer_down || kind == Kind::mixer_up;
     const bool readable = tensor->type == GGML_TYPE_F32 ||
                           (projection && tensor->type == GGML_TYPE_Q8_0 && tensor->ne[0] % 32 == 0);
-    if (!readable || !ggml_is_contiguous(tensor) || !ggml_backend_buffer_is_host(tensor->buffer)) {
+    const bool host = ggml_backend_buffer_is_host(tensor->buffer);
+    if (!readable || !ggml_is_contiguous(tensor) || (!host && !bytes)) {
         return;
+    }
+    const void *data = tensor->data;
+    if (!host) {
+        const size_t size = ggml_nbytes(tensor);
+        const auto &copy = host_copies_.emplace_back(new uint8_t[size]);
+        std::memcpy(copy.get(), bytes, size);
+        host_copy_bytes_ += size;
+        data = copy.get();
     }
     if (static_cast<int>(layers_.size()) <= index) {
         layers_.resize(index + 1);
@@ -846,18 +859,24 @@ void ExpertStore::add_router_tensor(ggml_tensor *tensor) {
     auto &layer = *layers_[index];
     switch (kind) {
     case Kind::router:
-        layer.router = static_cast<const float *>(tensor->data);
+        layer.router = static_cast<const float *>(data);
         layer.width = static_cast<int>(tensor->ne[0]);
         layer.router_rows = static_cast<int>(tensor->ne[1]);
         break;
-    case Kind::norm: layer.norm = static_cast<const float *>(tensor->data); break;
+    case Kind::norm: layer.norm = static_cast<const float *>(data); break;
     case Kind::mixer_norm:
         // Loaded as [width, streams]: one RMS weight vector per stream.
-        layer.mixer_norm = static_cast<const float *>(tensor->data);
+        layer.mixer_norm = static_cast<const float *>(data);
         layer.streams = static_cast<int>(tensor->ne[1]);
         break;
-    case Kind::mixer_down: layer.mixer_down = tensor; break;
-    case Kind::mixer_up: layer.mixer_up = tensor; break;
+    case Kind::mixer_down:
+        layer.mixer_down = tensor;
+        layer.mixer_down_data = data;
+        break;
+    case Kind::mixer_up:
+        layer.mixer_up = tensor;
+        layer.mixer_up_data = data;
+        break;
     }
 }
 
@@ -891,13 +910,17 @@ void ExpertStore::attach_pack() {
     }
     plan_pack(expected);
     const PackHeader pack = read_pack_header(options_.pack_path);
-    check_pack_matches(pack, expected);
+    check_pack_matches(pack, expected, options_.layer_window);
     if (file_->size() != pack.file_bytes) {
         throw std::runtime_error("Expert pack size differs from its header");
     }
     // Banks take the pack's order, so a job's run of banks is one contiguous range of the packed expert.
     for (const auto &entry : pack.layers) {
-        Layer &layer = *layers_[entry.layer];
+        Layer *registered = layer_at(entry.layer);
+        if (!registered || registered->banks.empty()) {
+            continue; // another device's layer
+        }
+        Layer &layer = *registered;
         std::vector<Bank> ordered;
         for (const auto &packed : entry.banks) {
             const auto it = std::find_if(layer.banks.begin(), layer.banks.end(),
@@ -1371,7 +1394,8 @@ void ExpertStore::promote_cached(Layer &layer, const ggml_tensor *topk) {
     const ggml_tensor *order = topk->view_src;
     const int selected = static_cast<int>(topk->ne[0]);
     if (topk->ne[1] != 1 || !order || order->op != GGML_OP_ARGSORT || order->type != GGML_TYPE_I32 ||
-        topk->view_offs != 0 || ggml_nrows(order) != 1 || order->ne[0] < routing_max_rank_ || selected != experts_used_) {
+        topk->view_offs != 0 || ggml_nrows(order) != 1 || order->ne[0] < routing_max_rank_ || selected != experts_used_ ||
+        !in_host_memory(order)) {
         return;
     }
     const int substituted = prefer_cached(layer, static_cast<int32_t *>(order->data));
@@ -1518,7 +1542,13 @@ bool ExpertStore::observe(ggml_tensor *tensor, bool ask, void *opaque) {
             store.wait_predictor(); // the scratch buffers are the predictor's
             const auto start = Clock::now();
             const size_t width = lookahead_width(*next);
-            store.score(*next, static_cast<const float *>(tensor->data), ggml_nelements(tensor) / static_cast<int64_t>(width),
+            const auto *rows = static_cast<const float *>(tensor->data);
+            if (!in_host_memory(tensor)) {
+                store.rows_host_.resize(static_cast<size_t>(ggml_nelements(tensor)));
+                ggml_backend_tensor_get(tensor, store.rows_host_.data(), 0, ggml_nbytes(tensor));
+                rows = store.rows_host_.data();
+            }
+            store.score(*next, rows, ggml_nelements(tensor) / static_cast<int64_t>(width),
                         width * sizeof(float), store.options_.lookahead_late_gate, next->late_prediction, next->late_rank);
             next->late_valid = true;
             store.stats_.late_ms += since(start);
@@ -1581,8 +1611,14 @@ bool ExpertStore::on_topk(int layer, const ggml_tensor *tensor) {
             promote_cached(*routed, tensor);
         }
     }
+    const auto *ids = static_cast<const char *>(tensor->data);
+    if (!in_host_memory(tensor)) {
+        ids_host_.resize(ggml_nbytes(tensor));
+        ggml_backend_tensor_get(tensor, ids_host_.data(), 0, ids_host_.size());
+        ids = reinterpret_cast<const char *>(ids_host_.data());
+    }
     if (decode_phase_ && !oracle_routes_.empty()) {
-        if (!ensure(layer, tensor)) {
+        if (!ensure(layer, tensor, ids)) {
             return false;
         }
         prefetch_oracle(layer);
@@ -1599,16 +1635,26 @@ bool ExpertStore::on_topk(int layer, const ggml_tensor *tensor) {
     const int64_t rows = usable ? ggml_nelements(residual) / static_cast<int64_t>(width) : 0;
     if (!usable || !predictor_.joinable()) {
         if (usable) {
-            predict(layer, static_cast<const float *>(residual->data), rows, width * sizeof(float));
-            predict_after(layer, static_cast<const float *>(residual->data), rows, width * sizeof(float));
+            const auto *input = static_cast<const float *>(residual->data);
+            if (!in_host_memory(residual)) {
+                predict_input_.resize(width * rows);
+                ggml_backend_tensor_get(residual, predict_input_.data(), 0, width * rows * sizeof(float));
+                input = predict_input_.data();
+            }
+            predict(layer, input, rows, width * sizeof(float));
+            predict_after(layer, input, rows, width * sizeof(float));
         }
-        return ensure(layer, tensor);
+        return ensure(layer, tensor, ids);
     }
     // The residual stays allocated only until the post-MoE add, which the graph may reach before the
     // predictor runs, so it is copied (8-40 KiB per row) first.
     predict_input_.resize(width * rows);
-    std::memcpy(predict_input_.data(), residual->data, width * rows * sizeof(float));
-    const bool ok = ensure(layer, tensor);
+    if (in_host_memory(residual)) {
+        std::memcpy(predict_input_.data(), residual->data, width * rows * sizeof(float));
+    } else {
+        ggml_backend_tensor_get(residual, predict_input_.data(), 0, width * rows * sizeof(float));
+    }
+    const bool ok = ensure(layer, tensor, ids);
     {
         std::lock_guard lock(predict_mutex_);
         predict_layer_ = layer;
@@ -1620,7 +1666,7 @@ bool ExpertStore::on_topk(int layer, const ggml_tensor *tensor) {
     return ok;
 }
 
-bool ExpertStore::ensure(int layer_index, const ggml_tensor *ids) {
+bool ExpertStore::ensure(int layer_index, const ggml_tensor *ids, const char *ids_data) {
     auto *layer_pointer = layer_at(layer_index);
     if (!layer_pointer || layer_pointer->banks.empty()) {
         return true;
@@ -1634,7 +1680,7 @@ bool ExpertStore::ensure(int layer_index, const ggml_tensor *ids) {
         fail("Expert selection tensor is not I32");
         return false;
     }
-    if (!oracle_routes_.empty() && !check_oracle(layer_index, ids)) {
+    if (!oracle_routes_.empty() && !check_oracle(layer_index, ids, ids_data)) {
         aborted_.store(true);
         return false;
     }
@@ -1648,8 +1694,7 @@ bool ExpertStore::ensure(int layer_index, const ggml_tensor *ids) {
     }
     for (int64_t row = 0; row < rows; ++row) {
         for (int64_t slot = 0; slot < selected; ++slot) {
-            const int32_t expert = *reinterpret_cast<const int32_t *>(static_cast<const char *>(ids->data) +
-                                                                      row * ids->nb[1] + slot * ids->nb[0]);
+            const int32_t expert = *reinterpret_cast<const int32_t *>(ids_data + row * ids->nb[1] + slot * ids->nb[0]);
             if (expert < 0 || expert >= layer.experts) {
                 fail("Router selected an out-of-range expert");
                 return false;
@@ -1665,9 +1710,10 @@ bool ExpertStore::ensure(int layer_index, const ggml_tensor *ids) {
     }
     if (trace_) {
         // The selection is the head of the router's full argsort (its view source): the next ranks are recorded
-        // for offline cache-policy studies.
+        // for offline cache-policy studies (when the selection is in host memory).
         const ggml_tensor *order = ids->view_src;
-        if (order && order->type == GGML_TYPE_I32 && order->ne[0] > selected && order->nb[1] == ids->nb[1]) {
+        if (order && order->type == GGML_TYPE_I32 && order->ne[0] > selected && order->nb[1] == ids->nb[1] &&
+            ids_data == ids->data) {
             const int64_t ranks = std::min<int64_t>(order->ne[0], 64);
             trace_ << "],\"ranking\":[";
             for (int64_t row = 0; row < rows; ++row) {
@@ -1832,7 +1878,7 @@ bool ExpertStore::ensure(int layer_index, const ggml_tensor *ids) {
     return true;
 }
 
-bool ExpertStore::check_oracle(int layer_index, const ggml_tensor *ids) {
+bool ExpertStore::check_oracle(int layer_index, const ggml_tensor *ids, const char *ids_data) {
     if (oracle_cursor_ >= oracle_routes_.size()) {
         fail("Diagnostic oracle exhausted before native routing");
         return false;
@@ -1845,8 +1891,7 @@ bool ExpertStore::check_oracle(int layer_index, const ggml_tensor *ids) {
     }
     for (int64_t row = 0; row < ids->ne[1]; ++row) {
         for (int64_t slot = 0; slot < ids->ne[0]; ++slot) {
-            const auto actual = *reinterpret_cast<const int32_t *>(static_cast<const char *>(ids->data) +
-                                                                   row * ids->nb[1] + slot * ids->nb[0]);
+            const auto actual = *reinterpret_cast<const int32_t *>(ids_data + row * ids->nb[1] + slot * ids->nb[0]);
             if (actual != route.experts[row * ids->ne[0] + slot]) {
                 fail("Diagnostic oracle disagrees with native routing");
                 return false;
@@ -2113,25 +2158,25 @@ void ExpertStore::mix(const Layer &layer, const float *x, float *out, bool use_g
         }
         return;
     }
-    project(layer.mixer_down, normed, low);
+    project(layer.mixer_down, layer.mixer_down_data, normed, low);
     for (int64_t j = 0; j < layer.mixer_down->ne[1]; ++j) {
         const float v = low[j] * inverse;
         low[j] = v / (1.0f + std::exp(-v));
     }
-    project(layer.mixer_up, low, gate);
+    project(layer.mixer_up, layer.mixer_up_data, low, gate);
     simd::gated_mean(normed, gate, out, width, streams);
 }
 
-void ExpertStore::project(const ggml_tensor *weights, const float *x, float *out) {
+void ExpertStore::project(const ggml_tensor *weights, const void *weights_data, const float *x, float *out) {
     const size_t n = static_cast<size_t>(weights->ne[0]), rows = static_cast<size_t>(weights->ne[1]);
     const size_t chunk = row_chunk(rows);
     if (weights->type == GGML_TYPE_F32) {
-        const auto *data = static_cast<const float *>(weights->data);
+        const auto *data = static_cast<const float *>(weights_data);
         parallel_rows(rows, chunk, [&](size_t begin, size_t end) { simd::gemv_rows(data + begin * n, x, out + begin, end - begin, n); });
         return;
     }
     simd::quantize_blocks(x, n, quant_.data(), quant_scales_.data());
-    const auto *data = static_cast<const uint8_t *>(weights->data);
+    const auto *data = static_cast<const uint8_t *>(weights_data);
     const size_t stride = weights->nb[1];
     parallel_rows(rows, chunk, [&](size_t begin, size_t end) {
         simd::gemv_q8_0(data + begin * stride, stride, quant_.data(), quant_scales_.data(), out + begin, end - begin, n);

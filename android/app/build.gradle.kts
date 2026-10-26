@@ -80,6 +80,13 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
+    // Device pairing: QR codes drawn and decoded on the phone (ZXing, Apache 2.0), camera through CameraX. Neither
+    // uses a network service or downloads a model.
+    implementation("com.google.zxing:core:3.5.3")
+    val camerax = "1.4.2"
+    implementation("androidx.camera:camera-camera2:$camerax")
+    implementation("androidx.camera:camera-lifecycle:$camerax")
+    implementation("androidx.camera:camera-view:$camerax")
     // Markdown answers: CommonMark parser with GFM tables and strikethrough, rendered by Equity's Compose code.
     implementation("org.commonmark:commonmark:0.27.0")
     implementation("org.commonmark:commonmark-ext-gfm-tables:0.27.0")

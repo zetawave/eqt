@@ -46,6 +46,8 @@ data class Settings(
     val thinking: Boolean = false,
     /** Uses verified prompt continuations on models with a measured lookup profile. */
     val promptLookup: Boolean = true,
+    /** Large models that support it load across the linked devices (Devices) that hold the same file. */
+    val useLinkedDevices: Boolean = true,
 )
 
 object SettingsStore {
@@ -65,6 +67,7 @@ object SettingsStore {
             gpu = p.getBoolean("gpu", d.gpu),
             thinking = p.getBoolean("thinking", d.thinking),
             promptLookup = p.getBoolean("prompt_lookup", d.promptLookup),
+            useLinkedDevices = p.getBoolean("use_linked_devices", d.useLinkedDevices),
         )
     }
 
@@ -76,7 +79,7 @@ object SettingsStore {
             .putFloat("temperature", next.temperature).putInt("threads", next.threads)
             .putInt("context", next.context).putInt("expert_cache", next.expertCacheMiB)
             .putBoolean("gpu", next.gpu).putBoolean("thinking", next.thinking)
-            .putBoolean("prompt_lookup", next.promptLookup).apply()
+            .putBoolean("prompt_lookup", next.promptLookup).putBoolean("use_linked_devices", next.useLinkedDevices).apply()
     }
 }
 
@@ -117,6 +120,8 @@ data class EngineState(
     val steeringOperation: Boolean = false,
     /** Context window of the loaded model, in tokens. */
     val contextSize: Int? = null,
+    /** Linked devices running part of the loaded model's layers, in layer order. */
+    val linked: List<String> = emptyList(),
 ) {
     val busy get() = steeringOperation || phase == Phase.Loading || phase == Phase.Generating || phase == Phase.Unloading
 }
@@ -151,8 +156,13 @@ object EngineController {
         val kvStorageMiBPer1k: Int = 0,
         val kvMemoryMiBPer1k: Int = 0,
         val promptLookup: Boolean = false,
+        /** The catalog model, when this is one; a model with layer windows may load across linked devices. */
+        val model: CatalogModel? = null,
+        val linkedDevices: Boolean = false,
     )
     private var loadedSource: ModelSource? = null
+    // The split of the loaded model when linked devices run part of it; null on this phone alone.
+    private var loadedPlan: ClusterPlan? = null
     private var trainedContext: Int? = null
     private var lookupReady = false
     @Volatile private var cancelled = false
@@ -319,6 +329,10 @@ object EngineController {
     fun load(context: Context, model: CatalogModel) {
         val app = context.applicationContext
         val settings = SettingsStore.state.value
+        if (NodeMode.state.value.running) {
+            update { it.copy(error = strings.getString(R.string.this_phone_is_shared)) }
+            return
+        }
         startLoad(app, model.id, model.name)
         task {
             guardLoad {
@@ -331,7 +345,8 @@ object EngineController {
                 loadSource(app, ModelSource(path.absolutePath, model.sha256, model.streamed, model.residentMiB,
                     model.contextMiBPer1k, path.length(), settings,
                     projector?.let { ModelFiles.final(app, it).absolutePath }, visionMiB, model.stream, model.trainedContext,
-                    model.kvStorageMiBPer1k, model.kvMemoryMiBPer1k, model.promptLookup))
+                    model.kvStorageMiBPer1k, model.kvMemoryMiBPer1k, model.promptLookup, model = model,
+                    linkedDevices = settings.useLinkedDevices && model.layerWindows))
             }
         }
     }
@@ -340,6 +355,10 @@ object EngineController {
     fun load(context: Context, uri: Uri) {
         val app = context.applicationContext
         val settings = SettingsStore.state.value
+        if (NodeMode.state.value.running) {
+            update { it.copy(error = strings.getString(R.string.this_phone_is_shared)) }
+            return
+        }
         startLoad(app, null, strings.getString(R.string.local_model))
         task {
             guardLoad {
@@ -558,7 +577,28 @@ object EngineController {
         // Reclaim the previous context and expert cache before sizing their replacements from free memory.
         NativeBridge.unload()
         loadedSource = null
+        loadedPlan = null
+        Cluster.inUse.value = emptyMap()
         lookupReady = false
+        val plan = source.model?.takeIf { source.linkedDevices && source.streamed }?.let { model ->
+            runCatching {
+                val settings = source.settings
+                val batch = if (settings.gpu) 2048 else 512
+                val tokens = settings.context.takeIf { it > 0 } ?: MIN_AUTO_CONTEXT
+                Cluster.plan(model, source.path, availableMiB(context), batch, tokens, fullSpeedMemoryMiB(model))
+            }.getOrNull()?.takeIf { it.stages.isNotEmpty() }
+        }
+        if (plan != null) {
+            try {
+                loadCluster(context, source, plan, growing)
+                return
+            } catch (error: Exception) {
+                if (cancelled) throw error
+                // A linked device that cannot take part leaves the model to this phone alone; the answer is the same.
+                runCatching { NativeBridge.unload() }
+                update { it.copy(error = strings.getString(R.string.linked_devices_failed_loaded_here_1_s, error.message ?: "")) }
+            }
+        }
         fun options(visionMiB: Int) = loadOptions(context, source.streamed, source.residentMiB,
             source.contextMiBPer1k, source.fileBytes, source.settings, visionMiB, source.stream, source.trainedContext,
             source.kvStorageMiBPer1k, source.kvMemoryMiBPer1k, source.promptLookup)
@@ -583,10 +623,73 @@ object EngineController {
         refreshSteering(context)
     }
 
-    private fun loadNative(path: String, options: JSONObject, hash: String?, note: String?, growing: Boolean) {
+    /**
+     * This phone loads layers [0, plan.localEnd) and the linked devices their windows, in parallel. Text only: images,
+     * saved sessions, steering and prompt lookup need the whole model on one device.
+     */
+    private fun loadCluster(context: Context, source: ModelSource, plan: ClusterPlan, growing: Boolean) {
+        val model = requireNotNull(source.model)
+        val windowShared = Cluster.localSharedMiB(source.path, model.sha256, plan.localEnd)
+        // Recurrent and n-gram convolution state belong to their layers as well.
+        val residentMiB = windowShared + 113 * plan.localEnd / plan.layers + 64
+        val settings = source.settings.copy(gpu = false)
+        val options = loadOptions(context, true, residentMiB, source.contextMiBPer1k, source.fileBytes, settings, 0,
+            source.stream, source.trainedContext, source.kvStorageMiBPer1k, source.kvMemoryMiBPer1k, false)
+        source.hash?.let { options.put("model_sha256", it) }
+        File(source.path.removeSuffix(".gguf") + ".eqtpack").takeIf { it.isFile }?.let { options.put("expert_pack", it.path) }
+        val nodeOptions = JSONObject()
+        for (key in listOf("context", "batch", "io_threads", "direct_io", "prefetch", "coalesce_kib", "coalesce_gap")) {
+            if (options.has(key)) nodeOptions.put(key, options.get(key))
+        }
+        model.stream.tuning.forEach { (key, value) -> nodeOptions.put(key, value) }
+        nodeOptions.put("memory", JSONObject().put("compute_mib_per_512", model.stream.computeMiBPer512)
+            .put("context_mib_per_1k", model.contextMiBPer1k).put("kv_memory_mib_per_1k", model.kvMemoryMiBPer1k))
+            .put("kv_on_storage", options.has("kv_file_dir"))
+        val stages = JSONArray()
+        plan.stages.forEach { stage ->
+            // A computer keeps far more of its layers' experts in memory than a phone can.
+            val options = JSONObject(nodeOptions.toString()).put("max_cache_mib", if (stage.device.computer) 12_288 else 3_072)
+            stages.put(JSONObject().put("node", JSONObject(stage.device.peer)).put("window", JSONArray().put(stage.begin).put(stage.end))
+                .put("options", options))
+        }
+        options.put("cluster", JSONObject().put("state", Cluster.stateDir(context).path).put("name", Cluster.deviceName(context))
+            .put("model_sha256", model.sha256).put("stages", stages))
+        update { it.copy(status = strings.getString(R.string.connecting_to_linked_devices)) }
+        loadNative(source.path, options, source.hash, null, growing, plan)
+        loadedPlan = plan
+        Cluster.inUse.value = plan.stages.associate { it.device.id to (it.begin to it.end) }
+        loadedSource = source.copy(settings = settings, projectorPath = null)
+        refreshSteering(context)
+    }
+
+    private fun loadNative(path: String, options: JSONObject, hash: String?, note: String?, growing: Boolean,
+                           plan: ClusterPlan? = null) {
+        // With linked devices, every device reports its own progress; the slowest sets the bar.
+        val remote = mutableMapOf<String, Int>()
+        var local = 0
+        val lock = Any()
         val progress = ByteSink { bytes ->
-            val percent = bytes.decodeToString().toIntOrNull()
-            update { it.copy(loadPercent = percent, status = strings.getString(R.string.loading_1_d, percent ?: 0)) }
+            val text = bytes.decodeToString()
+            synchronized(lock) {
+                if (text.startsWith("{")) {
+                    val event = JSONObject(text)
+                    val name = event.optString("node")
+                    when (event.optString("event")) {
+                        "connected" -> remote.putIfAbsent(name, 0)
+                        "progress" -> remote[name] = event.optInt("percent")
+                    }
+                } else {
+                    local = text.toIntOrNull() ?: local
+                }
+                if (plan == null) {
+                    update { it.copy(loadPercent = local, status = strings.getString(R.string.loading_1_d, local)) }
+                } else {
+                    val parts = listOf(strings.getString(R.string.this_phone_percent_1_d, local)) +
+                        remote.map { (name, percent) -> strings.getString(R.string.device_percent_1_s_2_d, name, percent) }
+                    val slowest = (remote.values + local).minOrNull() ?: local
+                    update { it.copy(loadPercent = slowest, status = strings.getString(R.string.loading_with_1_s, parts.joinToString(" · "))) }
+                }
+            }
         }
         var gpuNote: String? = null
         val info = try {
@@ -622,6 +725,12 @@ object EngineController {
                 if (!options.optBoolean("direct_io")) append(strings.getString(R.string.buffered_reads))
             }
             if (vision) append(" · images")
+            plan?.let { cluster ->
+                append(strings.getString(R.string.value_with_1_s, cluster.stages.joinToString(", ") {
+                    "${it.device.name} (${it.begin}–${it.end - 1})"
+                }))
+                append(" · ").append(strings.getString(R.string.images_off_with_linked_devices))
+            }
             note?.let { append(" · ").append(it) }
             gpuNote?.let { append(" · ").append(it) }
         }
@@ -631,7 +740,8 @@ object EngineController {
                 status = if (growing) strings.getString(R.string.reading_your_message) else strings.getString(R.string.ready), vision = vision)
                 .copy(modelSha256 = hash, architecture = info.getString("architecture"),
                     embeddingSize = info.getInt("embedding_size"), decoderBlocks = info.getInt("decoder_blocks"),
-                    thinkingSupported = info.optBoolean("thinking_supported"), contextSize = info.getInt("context"))
+                    thinkingSupported = info.optBoolean("thinking_supported"), contextSize = info.getInt("context"),
+                    linked = plan?.stages?.map { s -> s.device.name } ?: emptyList())
         }
     }
 
@@ -667,6 +777,8 @@ object EngineController {
         descriptor?.close()
         descriptor = null
         loadedSource = null
+        loadedPlan = null
+        Cluster.inUse.value = emptyMap()
         trainedContext = null
         lookupReady = false
         modelHash = null
@@ -747,10 +859,10 @@ object EngineController {
                 // A chat that keeps its state restores it when another chat or a reload replaced it in memory, and
                 // saves it after each answer. It needs a verified model, and thinking turns are rebuilt anyway
                 // (their reasoning is not sent back), so they neither read nor write it.
-                if (chat.session && modelHash != null && !thinking) {
+                if (chat.session && modelHash != null && !thinking && loadedPlan == null) {
                     request.put("session", JSONObject().put("path", ChatStore.sessionFile(chat.id).absolutePath))
                 }
-                if (steering.enabled) {
+                if (steering.enabled && loadedPlan == null) {
                     request.put("model_sha256", engine.modelSha256)
                         .put("steering", requireNotNull(engine.steeringProfile).request(app, steering.strength))
                 }
@@ -758,7 +870,8 @@ object EngineController {
                     val parts = messages.getJSONObject(index).optJSONArray("content")
                     parts != null && (0 until parts.length()).any { parts.optJSONObject(it)?.optString("type") == "image" }
                 }
-                if (settings.promptLookup && lookupReady && settings.temperature == 0f && !hasImages && !steering.enabled) {
+                if (settings.promptLookup && lookupReady && settings.temperature == 0f && !hasImages && !steering.enabled &&
+                    loadedPlan == null) {
                     request.put("prompt_lookup", LOOKUP_DRAFT_MAX)
                 }
                 generateWithContext(app, request, ByteSink { chunk ->
@@ -813,6 +926,7 @@ object EngineController {
             val thoughtMs = if (thinking) json.getDouble("reasoning_ms").toLong() else null
             val termination = json.getString("termination")
             val speed = json.getDouble("decode_tokens_per_second")
+            engine.modelId?.let { id -> if (Catalog.byId(id)?.layerWindows == true) Cluster.record(id, json, loadedPlan) }
             val stats = buildString {
                 append("%.1f tok/s".format(Locale.US, speed))
                 append(" · ${json.getInt("generated_tokens")} tokens")
@@ -825,6 +939,7 @@ object EngineController {
                     append(strings.getString(R.string.resumed_1_d_saved_tokens, it.optInt("restored_tokens")))
                 }
                 if (!json.isNull("steering")) append(strings.getString(R.string.steering_1_2f, steering.strength))
+                loadedPlan?.let { append(strings.getString(R.string.value_1_d_devices, it.stages.size + 1)) }
             }
             val stopped = termination == "cancelled"
             val contextTokens = json.getInt("prompt_tokens") + json.getInt("generated_tokens")

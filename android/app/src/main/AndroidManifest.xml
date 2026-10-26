@@ -1,8 +1,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <!-- Network is used only for model downloads the user starts; inference runs offline. -->
+    <!-- The network carries only what the user starts: model downloads, and the encrypted local link between the
+         user's own paired devices (Devices). No cloud service, account or telemetry. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- A low-latency Wi-Fi lock while this phone serves as a node. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- Scanning another device's pairing code. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -22,12 +29,22 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- A node's pairing code opened from another app (the system camera): Equity asks before pairing. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="equity-node" android:host="pair" />
+            </intent-filter>
         </activity>
         <service android:name=".InferenceService" android:exported="false"
             android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="On-device language model inference started by the user, which must finish an answer while the app is in the background" />
         </service>
+        <!-- This phone serving part of a model to another of the user's devices that paired with it. -->
+        <service android:name=".NodeService" android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
         <service android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync" tools:node="merge" />
         <!-- Camera captures are written to the app's cache through this provider, then imported as attachments. -->

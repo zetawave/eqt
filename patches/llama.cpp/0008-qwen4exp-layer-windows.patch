@@ -1,0 +1,333 @@
+diff --git a/include/llama.h b/include/llama.h
+index 16ca931..1a7f5e7 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -346,6 +346,13 @@ extern "C" {
+         // override key-value pairs of the model meta data
+         const struct llama_model_kv_override * kv_overrides;
+ 
++        // Equity layer windows [EXPERIMENTAL]: load and run only decoder layers [layer_begin, layer_end) of a
++        // qwen4exp model, so that devices can split one model; -1 ends at the last layer. A window that starts after
++        // layer 0 takes the hyper-connection residual streams as input; one that ends before the last layer outputs
++        // them (llama_set_embeddings_nextn, unmasked) instead of logits. Only that window's weights are loaded.
++        int32_t layer_begin;
++        int32_t layer_end;
++
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool check_tensors;   // validate model tensor data
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index ecd48dd..ec3ec5e 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -1121,7 +1121,9 @@ size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch a
+ 
+ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
+         n_tokens_max(llama_n_batch(ctx)),
+-        n_embd_inp(llama_batch_ext_select_n_embd_inp(ctx->get_cparams().ctx_type, llama_get_model(ctx)->arch, llama_get_model(ctx)->hparams)),
++        // a layer window after the first layer reads the residual streams, one hc-wide row per token
++        n_embd_inp(llama_get_model(ctx)->layer_window_begin() > 0 ? llama_get_model(ctx)->hparams.n_embd_out()
++                : llama_batch_ext_select_n_embd_inp(ctx->get_cparams().ctx_type, llama_get_model(ctx)->arch, llama_get_model(ctx)->hparams)),
+         n_embd_inp_enc(llama_get_model(ctx)->hparams.n_embd_inp_enc()),
+         n_seq_max(llama_n_seq_max(ctx)),
+         mem(llama_get_memory(ctx)),
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 97e0cee..77b1e92 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1480,6 +1480,22 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+     // per-arch hparams
+     load_arch_hparams(ml);
+ 
++    if (layer_windowed()) {
++        // only this graph reads the residual streams from the batch and writes them out
++        if (arch != LLM_ARCH_QWEN4EXP) {
++            throw std::runtime_error("layer windows are supported for qwen4exp models only");
++        }
++        if (params.load_mtp) {
++            throw std::runtime_error("a layer window cannot load the MTP block");
++        }
++        if (params.layer_begin < 0 || params.layer_end < -1 ||
++            (params.layer_end >= 0 && ((uint32_t) params.layer_end > hparams.n_layer() || params.layer_end <= params.layer_begin)) ||
++            (uint32_t) params.layer_begin >= hparams.n_layer()) {
++            throw std::runtime_error(format("layer window [%d, %d) is outside the model's %u layers",
++                                            params.layer_begin, params.layer_end, hparams.n_layer()));
++        }
++    }
++
+     pimpl->n_bytes = ml.n_bytes;
+ 
+     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
+@@ -2014,6 +2030,26 @@ llama_split_mode llama_model::split_mode() const {
+     return params.split_mode;
+ }
+ 
++uint32_t llama_model::layer_window_begin() const {
++    return (uint32_t) std::max(0, params.layer_begin);
++}
++
++uint32_t llama_model::layer_window_end() const {
++    return params.layer_end < 0 ? hparams.n_layer() : std::min((uint32_t) params.layer_end, hparams.n_layer());
++}
++
++bool llama_model::layer_windowed() const {
++    return params.layer_begin != 0 || (params.layer_end >= 0 && (uint32_t) params.layer_end != hparams.n_layer());
++}
++
++bool llama_model::layer_in_window(uint32_t il) const {
++    return il >= layer_window_begin() && il < layer_window_end();
++}
++
++bool llama_model::layer_window_has_head() const {
++    return layer_window_end() == hparams.n_layer();
++}
++
+ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
+     std::map<ggml_backend_buffer_type_t, size_t> ret;
+     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+@@ -2725,6 +2761,21 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                                 filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                             }
+                         }
++
++                        // a layer window keeps the caches and states of its own layers only
++                        if (arch == LLM_ARCH_QWEN4EXP && layer_windowed()) {
++                            const uint32_t begin = layer_window_begin();
++                            const uint32_t end   = layer_window_end();
++                            const auto within = [begin, end](llama_memory_hybrid::layer_filter_cb inner) {
++                                return llama_memory_hybrid::layer_filter_cb(
++                                        [begin, end, inner](int32_t il) { return (uint32_t) il >= begin && (uint32_t) il < end && inner(il); });
++                            };
++                            filter_attn = within(std::move(filter_attn));
++                            filter_recr = within(std::move(filter_recr));
++                            if (filter_idx) {
++                                filter_idx = within(std::move(filter_idx));
++                            }
++                        }
+                     }
+ 
+                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+@@ -2935,6 +2986,8 @@ llama_model_params llama_model_default_params() {
+         /*.progress_callback           =*/ nullptr,
+         /*.progress_callback_user_data =*/ nullptr,
+         /*.kv_overrides                =*/ nullptr,
++        /*.layer_begin                 =*/ 0,
++        /*.layer_end                   =*/ -1,
+         /*.vocab_only                  =*/ false,
+         /*.check_tensors               =*/ false,
+         /*.use_extra_bufts             =*/ true,
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 2243377..7d96011 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -767,6 +767,15 @@ struct llama_model {
+     uint32_t n_gpu_layers() const;
+     llama_split_mode split_mode() const;
+ 
++    // the decoder layers this model holds and runs (llama_model_params.layer_begin/layer_end); the whole trunk
++    // unless a window was requested
++    uint32_t layer_window_begin() const;
++    uint32_t layer_window_end() const;
++    bool     layer_windowed() const;
++    bool     layer_in_window(uint32_t il) const;
++    // the window ends at the last layer, so the model holds the output head and computes logits
++    bool     layer_window_has_head() const;
++
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+ 
+     // total number of parameters in the model
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index d05e784..e4b84c2 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -180,16 +180,27 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+     const int  trunk_flags = mtp_only ? TENSOR_NOT_REQUIRED : 0;
+     const int  mtp_flags   = ml.load_mtp ? 0 : TENSOR_SKIP;
+ 
+-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
++    // a layer window holds its own layers, the token embedding only if it starts at layer 0, the PLE table only if
++    // it runs the PLE layer and the output head only if it ends at the last layer
++    const bool window_embd = layer_window_begin() == 0;
++    const bool window_head = layer_window_has_head();
++    bool window_ple = false;
++    for (int il = 0; il < n_layer; ++il) {
++        window_ple = window_ple || (hparams.is_ple(il) && layer_in_window(il));
++    }
++    const int skip = TENSOR_SKIP | TENSOR_NOT_REQUIRED;
++
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, window_embd ? 0 : skip);
+ 
+     // there is no output_norm: the final hyper-connection mixer carries it
+     // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
+-    hc_head_norm = create_tensor(tn(LLM_TENSOR_HC_HEAD_NORM, "weight"), { n_embd, hc }, trunk_flags | TENSOR_ALLOW_RESHAPE);
+-    hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags);
+-    hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
++    const int head_flags = window_head ? trunk_flags : skip;
++    hc_head_norm = create_tensor(tn(LLM_TENSOR_HC_HEAD_NORM, "weight"), { n_embd, hc }, head_flags | TENSOR_ALLOW_RESHAPE);
++    hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, head_flags);
++    hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, head_flags);
+ 
+-    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+-    if (output == NULL) {
++    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, window_head ? TENSOR_NOT_REQUIRED : skip);
++    if (output == NULL && window_head) {
+         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+     }
+ 
+@@ -212,7 +223,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+         }
+ 
+         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
++                                           { hparams.ple_head_dim, ple_rows }, window_ple ? TENSOR_READ_LAZY : skip);
+     }
+ 
+     auto load_block = [&](int il, int flags) {
+@@ -284,7 +295,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+     };
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-        load_block(il, trunk_flags);
++        load_block(il, layer_in_window(il) ? trunk_flags : skip);
+     }
+ 
+     // the MTP block: one full-attention QSA layer fed by [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream
+@@ -397,6 +408,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+     return cur;
+ }
+ 
++// The residual streams a layer window after layer 0 receives from the window before it: the batch embeddings, one
++// [n_embd * hc] row per token, in batch order.
++class llm_graph_input_qwen4exp_streams : public llm_graph_input_i {
++public:
++    explicit llm_graph_input_qwen4exp_streams(int64_t width) : width(width) {}
++    virtual ~llm_graph_input_qwen4exp_streams() = default;
++
++    void set_input(const llama_ubatch * ubatch) override {
++        GGML_ASSERT(ubatch->embd && "a layer window after layer 0 needs the residual streams as batch embeddings");
++        ggml_backend_tensor_set(streams, ubatch->embd, 0, ubatch->n_tokens*width*ggml_element_size(streams));
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        return streams->ne[1] == params.ubatch.n_tokens;
++    }
++
++    ggml_tensor * streams = nullptr; // F32 [n_embd * hc, n_tokens]
++
++    const int64_t width;
++};
++
+ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
+     llm_build_delta_net_base(params), model(model) {
+     const int64_t hc = hparams.dsv4_hc_mult;
+@@ -406,9 +438,26 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+     int sections[4];
+     std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
+ 
+-    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+-    cb(inpL, "model.input_embed", -1);
+-    ggml_build_forward_expand(gf, inpL);
++    // a layer window runs layers [il_begin, il_end) of the trunk: it starts from the token embedding only at layer 0
++    // and ends with the output head only at the last layer, otherwise it reads or writes the residual streams
++    const int  il_begin = (int) model.layer_window_begin();
++    const int  il_end   = (int) model.layer_window_end();
++    const bool has_head = model.layer_window_has_head();
++
++    ggml_tensor * inpL   = nullptr;
++    ggml_tensor * res_hc = nullptr;
++    if (il_begin == 0) {
++        inpL = build_inp_embd(model.tok_embd);
++        cb(inpL, "model.input_embed", -1);
++        ggml_build_forward_expand(gf, inpL);
++    } else {
++        auto inp_streams = std::make_unique<llm_graph_input_qwen4exp_streams>(n_embd*hc);
++        inp_streams->streams = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd*hc, n_tokens);
++        ggml_set_input(inp_streams->streams);
++        res_hc = ggml_reshape_3d(ctx0, inp_streams->streams, n_embd, hc, n_tokens);
++        res->add_input(std::move(inp_streams));
++        cb(res_hc, "window_input", -1);
++    }
+ 
+     auto * inp = build_inp_mem_hybrid();
+ 
+@@ -422,32 +471,39 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+                 "the indexer cache must track the attention cache cell for cell");
+     }
+ 
++    bool window_attn = false;
++    for (int il = il_begin; il < il_end; ++il) {
++        window_attn = window_attn || !hparams.is_recr(il);
++    }
++
+     // the QSA layers share one set of k-pool inputs
+     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
+     llm_graph_input_kpool * inp_kpool = nullptr;
+-    if (mctx_idx && hparams.indexer_kpool > 0) {
++    if (mctx_idx && hparams.indexer_kpool > 0 && window_attn) {
+         inp_kpool = build_inp_kpool(mctx_hyb);
+     }
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    ggml_tensor * inp_out_ids = has_head ? build_inp_out_ids() : nullptr;
+ 
+     ggml_tensor * ple_emb = nullptr;
+-    if (hparams.ple_n_heads > 0) {
++    if (model.per_layer_tok_embd) {
+         ple_emb = build_inp_ple(mctx_hyb);
+         // make sure ple_emb and build_inp_embd are in the same graph split
+         ggml_build_forward_expand(gf, ple_emb);
+     }
+ 
+-    // the wide residual starts as hc identical copies of the embedding
+-    ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
+-            ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+-            n_embd, hc, n_tokens, 1);
+-    cb(res_hc, "hc_init", -1);
+-    // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+-    ggml_build_forward_expand(gf, res_hc);
++    if (il_begin == 0) {
++        // the wide residual starts as hc identical copies of the embedding
++        res_hc = ggml_repeat_4d(ctx0,
++                ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
++                n_embd, hc, n_tokens, 1);
++        cb(res_hc, "hc_init", -1);
++        // make sure hc_init is in the same graph split as the first layer (-sm tensor)
++        ggml_build_forward_expand(gf, res_hc);
++    }
+ 
+-    for (int il = 0; il < n_layer; ++il) {
++    for (int il = il_begin; il < il_end; ++il) {
+         res->t_layer_inp[il] = res_hc;
+ 
+         if (hparams.is_ple(il)) {
+@@ -503,6 +559,29 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+         cb(res_hc, "l_last", il);
+     }
+ 
++    if (model.layer_windowed()) {
++        // the memory inputs are set for every batch, also when no layer of this window reads them
++        ggml_build_forward_expand(gf, inp_pos);
++        if (const auto * attn = inp->get_attn()) {
++            for (ggml_tensor * t : { attn->self_k_idxs, attn->self_v_idxs, attn->self_kq_mask, attn->self_k_rot, attn->self_v_rot }) {
++                if (t) {
++                    ggml_build_forward_expand(gf, t);
++                }
++            }
++        }
++        if (const auto * recr = inp->get_recr(); recr && recr->s_copy) {
++            ggml_build_forward_expand(gf, recr->s_copy);
++        }
++    }
++
++    if (!has_head) {
++        // the next window continues from these streams, for every row of the batch
++        res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
++        cb(res->t_h_nextn, "window_output", -1);
++        ggml_build_forward_expand(gf, res->t_h_nextn);
++        return;
++    }
++
+     // the MTP head reads the hc-wide residual, before the final mixer
+     if (cparams.embeddings_nextn) {
+         res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);

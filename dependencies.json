@@ -38,6 +38,11 @@
         "file": "patches/llama.cpp/0007-recurrent-state-read-in-place.patch",
         "sha256": "fd92d612331b19113be42547791e81e44fd2609aa5083714226fd9c74223baca",
         "purpose": "A decoding step of one sequence reads its recurrent states (DeltaNet and convolution) in place from the cache row they are written back to, instead of gathering a copy (3 MiB per DeltaNet layer on Qwen3.8); the row first receives a different source row. Bitwise equal; rollback slots and multi-token batches keep the gather"
+      },
+      {
+        "file": "patches/llama.cpp/0008-qwen4exp-layer-windows.patch",
+        "sha256": "f2417f829b256067031a6233be06e973de0876a9684fe2ec4e8405a7b713c1b9",
+        "purpose": "llama_model_params.layer_begin/layer_end (qwen4exp only): a model loads and runs one window of its decoder layers, so that paired devices split it (Equity's cluster). Only the window's tensors are created (the token embedding at layer 0, the PLE table with its layer, the output head at the last layer) and its contexts keep only those layers' caches and states. A window after layer 0 reads the hyper-connection residual streams as batch embeddings; one before the last layer writes them out (nextn embeddings, unmasked) instead of logits. Applied after 0004 to the same file. Without a window every graph and tensor is unchanged"
       }
     ]
   },
@@ -56,6 +61,22 @@
     "path": "third_party/spirv-headers",
     "license": "MIT (Khronos)",
     "purpose": "SPIR-V headers required by GGML's Vulkan backend (GPU mode)"
+  },
+  "monocypher": {
+    "url": "https://github.com/LoupVaillant/Monocypher.git",
+    "tag": "4.0.3",
+    "revision": "ab2b16dd619ad5f6979a4fbe69cfa324a6fcc35f",
+    "path": "third_party/monocypher",
+    "license": "BSD-2-Clause OR CC0-1.0 (used under BSD-2-Clause)",
+    "purpose": "Cluster link encryption between paired devices: X25519 key exchange, BLAKE2b key derivation and XChaCha20-Poly1305 authenticated streams (src/monocypher.c only)"
+  },
+  "qrcodegen": {
+    "url": "https://github.com/nayuki/QR-Code-generator.git",
+    "tag": "v1.8.0",
+    "revision": "720f62bddb7226106071d4728c292cb1df519ceb",
+    "path": "third_party/qrcodegen",
+    "license": "MIT",
+    "purpose": "Pairing QR code printed in the terminal by the eqt-node command-line node (cpp/qrcodegen.cpp only)"
   },
   "toolchain": {
     "ndk": "28.2.13676358",

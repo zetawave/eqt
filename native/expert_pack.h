@@ -59,7 +59,9 @@ std::vector<uint8_t> encode_pack_header(const PackHeader &header);
 PackHeader read_pack_header(const std::string &path, bool whole_file = true);
 // Throws unless `pack` holds exactly the banks of `expected` (planned from the GGUF being loaded): the same source
 // size, layers, tensors, types, shapes, GGUF offsets and packed placement.
-void check_pack_matches(const PackHeader &pack, const PackHeader &expected);
+// With `subset` (a layer window registers only its own layers), each expected layer must be in the pack as planned,
+// at whatever offset the whole pack gave it.
+void check_pack_matches(const PackHeader &pack, const PackHeader &expected, bool subset = false);
 
 // True when any of the file's [offset, offset + size) ranges contains deallocated blocks (a hole). eqt-pack move
 // leaves the routed ranges of a GGUF as holes; such a file must never be read without its pack. False where the

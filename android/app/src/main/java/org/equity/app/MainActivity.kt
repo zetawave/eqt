@@ -28,6 +28,14 @@ class MainActivity : ComponentActivity() {
 
     // Answers keep being written in the background (InferenceService); a notification tap opens their chat.
     private fun route(intent: Intent?) {
+        intent?.data?.takeIf { it.scheme == "equity-node" }?.let {
+            AppNavigation.pairUri.value = it.toString()
+            return
+        }
+        if (intent?.getBooleanExtra(NodeService.EXTRA_DEVICES, false) == true) {
+            AppNavigation.openDevices.value = true
+            return
+        }
         val chat = intent?.getStringExtra(Notifications.EXTRA_CHAT) ?: return
         ChatStore.open(chat)
         AppNavigation.openChat.value = chat

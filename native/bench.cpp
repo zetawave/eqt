@@ -1,4 +1,6 @@
+#include "cluster.h"
 #include "engine.h"
+#include <filesystem>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -35,7 +37,59 @@ int main(int argc, char **argv) {
         }
         eqt::Engine engine;
         engine.prepare();
-        engine.load(argv[1], request.value("load", eqt::Json::object()));
+        auto load = request.value("load", eqt::Json::object());
+        if (request.contains("cluster")) {
+            // The model split across paired devices: this device runs layers [0, first stage's begin); each stage
+            // names a node by its pairing URI the first time and by its id afterwards (kept in the state directory).
+            namespace cluster = eqt::cluster;
+            const auto &plan = request.at("cluster");
+            const std::filesystem::path state = plan.value("state", std::string("equity-coordinator"));
+            const auto identity = cluster::Identity::load_or_create((state / "identity.key").string());
+            const std::string self_name = plan.value("name", std::string("Equity coordinator"));
+            eqt::Json known = eqt::Json::object();
+            if (std::ifstream file(state / "nodes.json"); file) {
+                known = eqt::Json::parse(file);
+            }
+            std::vector<cluster::RemotePipeline::Stage> stages;
+            for (const auto &stage : plan.at("stages")) {
+                cluster::Peer peer;
+                if (stage.contains("pair_uri")) {
+                    peer = cluster::pair(identity, self_name, cluster::PairingOffer::parse(stage.at("pair_uri").get<std::string>()));
+                    cluster::Identity view;
+                    view.public_key = peer.key;
+                    known[view.id()] = peer.to_json();
+                    std::ofstream(state / "nodes.json", std::ios::trunc) << known.dump(2);
+                    std::cerr << "Paired " << peer.name << " (" << view.id() << ")" << std::endl;
+                } else {
+                    peer = cluster::Peer::from_json(known.at(stage.at("node_id").get<std::string>()));
+                }
+                auto options = plan.value("node_options", eqt::Json::object());
+                for (const char *key : {"context", "batch"}) {
+                    if (load.contains(key) && !options.contains(key)) {
+                        options[key] = load.at(key);
+                    }
+                }
+                options["kv_on_storage"] = load.contains("kv_file_dir");
+                stages.push_back({peer, stage.at("window").at(0).get<int>(), stage.at("window").at(1).get<int>(), options});
+            }
+            for (size_t i = 1; i < stages.size(); ++i) {
+                if (stages[i].begin != stages[i - 1].end) {
+                    throw std::invalid_argument("Cluster stages must cover consecutive layers");
+                }
+            }
+            load["layer_window"] = {{"begin", 0}, {"end", stages.front().begin}};
+            const std::string sha = plan.value("model_sha256", load.value("model_sha256", std::string()));
+            if (sha.size() != 64) {
+                throw std::invalid_argument("cluster.model_sha256 names the model the nodes load");
+            }
+            auto pipeline = std::make_shared<cluster::RemotePipeline>(identity, self_name, sha, std::move(stages),
+                                                                      [](const eqt::Json &event) { std::cerr << event.dump() << std::endl; });
+            engine.load(argv[1], load);
+            pipeline->wait();
+            engine.set_pipeline(pipeline);
+        } else {
+            engine.load(argv[1], load);
+        }
         const auto emit = [](const std::string &piece) { std::cout << piece << std::flush; };
         // "sequence": requests run one after another on the same loaded model; the result holds them in order.
         eqt::Json result;

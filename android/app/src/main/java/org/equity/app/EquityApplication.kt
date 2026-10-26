@@ -15,6 +15,10 @@ object AppVisibility {
 /** A chat to show, requested by a notification tap; the UI consumes it. */
 object AppNavigation {
     val openChat = MutableStateFlow<String?>(null)
+    /** The node notification's tap opens Devices. */
+    val openDevices = MutableStateFlow(false)
+    /** A pairing code opened as a link; Devices asks before pairing with it. */
+    val pairUri = MutableStateFlow<String?>(null)
 }
 
 class EquityApplication : Application() {
@@ -25,6 +29,7 @@ class EquityApplication : Application() {
         EngineController.init(this)
         SettingsStore.init(this)
         ChatStore.init(this)
+        Cluster.init(this)
         Notifications.ensureChannels(this)
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) {

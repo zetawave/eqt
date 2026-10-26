@@ -250,6 +250,17 @@ int allowed_cpus() {
 
 // Supplies tensor bytes for llama_model_init_from_user: routed banks are registered with the store,
 // all other tensors are read once into the resident host buffers llama allocated.
+// The weights the expert store's lookahead reads (ExpertStore::add_router_tensor).
+bool lookahead_weight(const char *name) {
+    static constexpr const char *suffixes[] = {".ffn_gate_inp.weight", ".post_attention_norm.weight",
+                                               ".hc_ffn_norm.weight", ".hc_ffn_down.weight", ".hc_ffn_up.weight"};
+    const size_t length = std::strlen(name);
+    return std::any_of(std::begin(suffixes), std::end(suffixes), [&](const char *suffix) {
+        const size_t n = std::strlen(suffix);
+        return length > n && std::strcmp(name + length - n, suffix) == 0;
+    });
+}
+
 struct TensorLoader {
     gguf_context *meta;
     ggml_context *shapes;
@@ -309,6 +320,7 @@ struct TensorLoader {
             return;
         }
         file.seekg(static_cast<std::streamoff>(offset));
+        std::vector<char> staging;
         if (ggml_backend_buffer_is_host(tensor->buffer)) {
             const auto base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(tensor->buffer));
             const auto address = reinterpret_cast<uintptr_t>(tensor->data);
@@ -318,14 +330,14 @@ struct TensorLoader {
             }
             file.read(static_cast<char *>(tensor->data), static_cast<std::streamsize>(size));
         } else {
-            std::vector<char> staging(size);
+            staging.resize(size);
             file.read(staging.data(), static_cast<std::streamsize>(size));
             ggml_backend_tensor_set(tensor, staging.data(), 0, size);
         }
         if (!file) {
             throw std::runtime_error(std::string("Short read for tensor ") + name);
         }
-        store->add_router_tensor(tensor);
+        store->add_router_tensor(tensor, staging.empty() ? nullptr : staging.data());
         done += size;
         const int percent = total ? static_cast<int>(done * 100 / total) : 100;
         if (progress && percent != last) {
@@ -733,6 +745,73 @@ Json process_memory() {
     return result;
 }
 
+Json gpu_device() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t device = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(device, &free, &total);
+            return {{"name", ggml_backend_dev_description(device)}, {"memory_free_bytes", free}, {"memory_total_bytes", total}};
+        }
+    }
+    return nullptr;
+}
+
+Json window_footprint(const std::string &path, int begin, int end) {
+    ggml_context *shapes_context = nullptr;
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> meta{
+        gguf_init_from_file(path.c_str(), {/*no_alloc =*/true, /*ctx =*/&shapes_context}), gguf_free};
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> shapes{shapes_context, ggml_free};
+    if (!meta) {
+        throw std::runtime_error("Cannot parse GGUF metadata");
+    }
+    const int64_t arch_key = gguf_find_key(meta.get(), "general.architecture");
+    const std::string arch = arch_key >= 0 && gguf_get_kv_type(meta.get(), arch_key) == GGUF_TYPE_STRING
+                                 ? gguf_get_val_str(meta.get(), arch_key) : "";
+    const int64_t layers = gguf_integer(meta.get(), arch + ".block_count") -
+                           std::max<int64_t>(0, gguf_integer(meta.get(), arch + ".nextn_predict_layers"));
+    if (layers <= 0 || begin < 0 || begin >= layers || (end >= 0 && (end <= begin || end > layers))) {
+        throw std::invalid_argument("Layer window outside the model");
+    }
+    const int64_t last = end < 0 ? layers : end;
+    const std::regex routed(routed_bank_pattern);
+    uint64_t shared = 0, routed_bytes = 0, layer_routed = 0, lookahead = 0;
+    std::vector<uint64_t> per_layer(static_cast<size_t>(layers), 0);
+    for (int64_t i = 0; i < gguf_get_n_tensors(meta.get()); ++i) {
+        const char *name = gguf_get_tensor_name(meta.get(), i);
+        const uint64_t bytes = gguf_get_tensor_size(meta.get(), i);
+        int layer = -1;
+        const bool block = std::sscanf(name, "blk.%d.", &layer) == 1;
+        if (block && layer >= layers) {
+            continue; // MTP block
+        }
+        const bool held = block ? layer >= begin && layer < last
+                                : std::strcmp(name, token_embedding) == 0 ? begin == 0 : last == layers;
+        if (std::regex_search(name, routed)) {
+            if (block) {
+                per_layer[layer] += bytes;
+            }
+            routed_bytes += held ? bytes : 0;
+        } else if (held && std::strcmp(name, token_embedding) != 0 && std::strcmp(name, ngram_embedding) != 0) {
+            shared += bytes;
+            lookahead += lookahead_weight(name) ? bytes : 0;
+        }
+    }
+    for (int64_t layer = begin; layer < last; ++layer) {
+        layer_routed = std::max(layer_routed, per_layer[layer]);
+    }
+    return {{"architecture", arch},
+            {"layers", layers},
+            {"begin", begin},
+            {"end", last},
+            {"shared_bytes", shared},
+            {"routed_bytes", routed_bytes},
+            {"largest_layer_routed_bytes", layer_routed},
+            {"lookahead_bytes", lookahead},
+            {"experts", std::max<int64_t>(0, gguf_integer(meta.get(), arch + ".expert_count"))},
+            {"experts_used", std::max<int64_t>(0, gguf_integer(meta.get(), arch + ".expert_used_count"))}};
+}
+
 std::string render_chat(const std::string &source, const Json &messages, bool thinking,
                         const std::string &bos, const std::string &eos) {
     if (source.empty()) {
@@ -799,6 +878,15 @@ struct Engine::State {
     double draft_p_min = 0;
     size_t n_embd = 0;
     std::vector<float> pending_h, verify_h, draft_h;
+    // layer_window: this load runs layers [window_begin, window_end) of n_layer. Without the output head it hands
+    // stage_width floats of residual streams per token to the next device instead of computing logits.
+    int window_begin = 0, window_end = 0, n_layer = 0;
+    bool windowed = false, window_head = true;
+    size_t stage_width = 0;
+    // Cluster node: the positions this stage's state holds, whether a request is open, and its sampler (head only).
+    int stage_past = 0;
+    bool stage_open = false, stage_decode = false;
+    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> stage_sampler{nullptr, llama_sampler_free};
     std::string chat_template;
     // Vision projector (mmproj GGUF). It is loaded only for requests with images and released as soon as they
     // are encoded, so text chats, prompt evaluation and decoding never hold its weights in memory.
@@ -806,6 +894,7 @@ struct Engine::State {
     // A streamed model's expert cache is emptied before the projector loads (images_release_expert_cache), so the
     // app need not keep the encoder's memory free beside the cache.
     bool images_release_cache = false;
+    bool weights_on_gpu = false; // gpu_weights
     int image_max_tokens = 0;
     int threads = 0;
     // Persistent pool sized to min(configured threads, allowed CPUs).
@@ -875,9 +964,27 @@ void Engine::prepare() {
 }
 void Engine::cancel() {
     cancelled_.store(true);
+    std::lock_guard lock(pipeline_mutex_);
+    if (pipeline_) {
+        pipeline_->cancel();
+    }
 }
 void Engine::unload() {
+    {
+        std::lock_guard lock(pipeline_mutex_);
+        pipeline_.reset();
+    }
+    if (state_ && state_->stage_open && state_->store) {
+        state_->store->end_request();
+    }
     state_.reset();
+}
+void Engine::set_pipeline(std::shared_ptr<Pipeline> pipeline) {
+    if (pipeline && (!state_ || state_->window_head)) {
+        throw std::invalid_argument("Only a load whose layer window ends before the last layer hands batches on");
+    }
+    std::lock_guard lock(pipeline_mutex_);
+    pipeline_ = std::move(pipeline);
 }
 
 Json Engine::load(const std::string &path, const Json &options, const Emit &progress) {
@@ -944,6 +1051,30 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
     uint64_t mapped_bytes = 0; // file-backed tensors, never resident as a whole
     std::vector<std::string> mapped_names;
     const bool gpu = options.value("gpu", false);
+    // gpu_weights (a computer's cluster node): the shared weights, KV cache and activations live on the first GPU
+    // device; routed experts stay in the CPU expert store, which reads the routing nodes back from the GPU.
+    const bool gpu_weights = options.value("gpu_weights", false);
+    ggml_backend_dev_t weights_device = nullptr;
+    if (gpu_weights) {
+        if (!streaming || gpu || resident_storage != "default" || options.contains("kv_file_dir") ||
+            options.value("mtp", false) || options.value("repack", false) || !projector.empty()) {
+            throw std::invalid_argument("gpu_weights needs streamed experts, without GPU mode, resident weights, KV on "
+                                        "storage, MTP, repacking or images");
+        }
+        for (size_t i = 0; i < ggml_backend_dev_count() && !weights_device; ++i) {
+            if (ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                weights_device = ggml_backend_dev_get(i);
+            }
+        }
+        if (!weights_device) {
+            throw std::runtime_error("gpu_weights: no GPU device (a build without the CUDA backend, or no GPU)");
+        }
+    }
+    uint64_t device_bytes = 0; // gpu_weights: shared weights and KV cache in GPU memory
+    // layer_window (cluster): this load holds decoder layers [begin, end) only; other devices run the rest.
+    const bool windowed = options.contains("layer_window") && !options.at("layer_window").is_null();
+    const int window_begin = windowed ? integer(options.at("layer_window"), "begin", 0, 0, 4096) : 0;
+    const int window_end = windowed ? integer(options.at("layer_window"), "end", -1, -1, 4096) : -1;
     GpuOptions gpu_options;
     gpu_options.min_rows = integer(options, "gpu_min_rows", gpu_options.min_rows, 1, 1 << 20);
     gpu_options.min_expert_rows = integer(options, "gpu_min_expert_rows", gpu_options.min_expert_rows, 1, 1 << 20);
@@ -976,16 +1107,41 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
             throw std::runtime_error("Cannot parse GGUF metadata");
         }
         const std::regex routed(routed_bank_pattern);
-        uint64_t routed_bytes = 0, router_q8_bytes = 0;
+        uint64_t routed_bytes = 0, router_q8_bytes = 0, lookahead_bytes = 0;
         const bool map_embeddings = options.value("map_embeddings", true);
+        // Shared weights a layer window leaves to other devices: llama.cpp does not create them (qwen4exp), so they
+        // are not resident. Blocks outside the window, and the output head unless the window ends at the last layer.
+        uint64_t outside_bytes = 0;
+        int64_t trunk_layers = -1;
+        if (windowed) {
+            const int64_t arch_key = gguf_find_key(state->meta.get(), "general.architecture");
+            const std::string arch_name = arch_key >= 0 && gguf_get_kv_type(state->meta.get(), arch_key) == GGUF_TYPE_STRING
+                                              ? gguf_get_val_str(state->meta.get(), arch_key) : "";
+            trunk_layers = gguf_integer(state->meta.get(), arch_name + ".block_count") -
+                           std::max<int64_t>(0, gguf_integer(state->meta.get(), arch_name + ".nextn_predict_layers"));
+        }
+        const auto window_holds = [&](const char *name) {
+            int layer = -1;
+            if (std::sscanf(name, "blk.%d.", &layer) == 1) {
+                return layer >= window_begin && (window_end < 0 || layer < window_end);
+            }
+            if (std::strcmp(name, token_embedding) == 0) {
+                return window_begin == 0;
+            }
+            return window_end < 0 || window_end == trunk_layers;
+        };
         for (int64_t i = 0; i < gguf_get_n_tensors(state->meta.get()); ++i) {
             const char *name = gguf_get_tensor_name(state->meta.get(), i);
             const uint64_t offset = gguf_get_data_offset(state->meta.get()) + gguf_get_tensor_offset(state->meta.get(), i);
             const size_t length = std::strlen(name), suffix = std::strlen(".ffn_gate_inp.weight");
             if (length > suffix && std::strcmp(name + length - suffix, ".ffn_gate_inp.weight") == 0 &&
-                gguf_get_tensor_type(state->meta.get(), i) == GGML_TYPE_F32) {
+                gguf_get_tensor_type(state->meta.get(), i) == GGML_TYPE_F32 && (!windowed || window_holds(name))) {
                 const ggml_tensor *router = ggml_get_tensor(state->shapes.get(), name);
                 router_q8_bytes += router && router->ne[0] % 32 == 0 ? ggml_row_size(GGML_TYPE_Q8_0, router->ne[0]) * router->ne[1] : 0;
+            }
+            // gpu_weights: the expert store keeps host copies of the weights its lookahead reads.
+            if (gpu_weights && lookahead_weight(name) && (!windowed || window_holds(name))) {
+                lookahead_bytes += gguf_get_tensor_size(state->meta.get(), i);
             }
             if (std::regex_search(name, routed)) {
                 routed_bytes += gguf_get_tensor_size(state->meta.get(), i);
@@ -996,6 +1152,8 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
                 routed_offsets[name] = offset;
                 mapped_bytes += gguf_get_tensor_size(state->meta.get(), i);
                 mapped_names.emplace_back(name);
+            } else if (windowed && !window_holds(name)) {
+                outside_bytes += gguf_get_tensor_size(state->meta.get(), i);
             }
         }
         if (!routed_bytes) {
@@ -1038,6 +1196,7 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
         expert_options.slots = options.value("expert_slots", true);
         expert_options.overlap_reads = options.value("overlap_reads", true);
         expert_options.pack_path = options.value("expert_pack", std::string());
+        expert_options.layer_window = windowed;
         expert_options.pack_split = integer(options, "expert_pack_split", 1, 1, 4);
         expert_options.trace_path = options.value("expert_trace", std::string());
         expert_options.oracle_path = options.value("diagnostic_oracle_routes", std::string());
@@ -1045,8 +1204,12 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
         if (options.contains("expert_layer_weights")) {
             expert_options.layer_weights = options.at("expert_layer_weights").get<std::vector<double>>();
         }
-        resident_bytes = size - routed_bytes - mapped_bytes + expert_options.budget_bytes +
+        resident_bytes = size - routed_bytes - mapped_bytes - outside_bytes + expert_options.budget_bytes +
                          (static_cast<uint64_t>(expert_options.prefill_prefetch_mib) << 20);
+        if (gpu_weights) {
+            device_bytes = size - routed_bytes - mapped_bytes - outside_bytes;
+            resident_bytes = resident_bytes - device_bytes + lookahead_bytes;
+        }
         // The lookahead's Q8_0 router copies stay resident beside the F32 routers the graph uses.
         resident_bytes += expert_options.prefetch && expert_options.lookahead_router_q8 ? router_q8_bytes : 0;
     } else if (options.contains("expert_cache_mib") || options.contains("expert_pack") || options.value("prefetch", false) ||
@@ -1110,7 +1273,18 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
         constexpr uint64_t page_allowance = 128ull << 20;
         kv_bytes = kv_bytes - attention_bytes + std::min(attention_bytes, page_allowance);
     }
-    resident_bytes += kv_bytes;
+    (weights_device ? device_bytes : resident_bytes) += kv_bytes;
+    if (weights_device) {
+        size_t device_free = 0, device_total = 0;
+        ggml_backend_dev_memory(weights_device, &device_free, &device_total);
+        // CUDA's context and the graph's compute buffers come on top of the weights and the KV cache.
+        constexpr uint64_t device_reserve = 768ull << 20;
+        if (device_bytes + device_reserve > device_free) {
+            throw std::runtime_error("Shared weights and KV cache need " + std::to_string((device_bytes + device_reserve) >> 20) +
+                                     " MiB of GPU memory with the compute reserve; " + ggml_backend_dev_description(weights_device) +
+                                     " has " + std::to_string(device_free >> 20) + " MiB free");
+        }
+    }
     // Admission is conservative, not an allocator-enforced RSS limit.
     if (resident_bytes > static_cast<uint64_t>(budget - 512) * 1024 * 1024) {
         throw std::runtime_error(streaming ? "Shared weights, expert cache and KV cache exceed the admission budget "
@@ -1129,6 +1303,13 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
     // backend in this process; the GPU path computes products through the CPU backend's hook instead.
     static ggml_backend_dev_t no_devices[] = {nullptr};
     model_params.devices = no_devices;
+    // gpu_weights: every layer on the device, except what the overrides below keep in the expert store.
+    ggml_backend_dev_t weight_devices[] = {weights_device, nullptr};
+    if (weights_device) {
+        model_params.devices = weight_devices;
+        model_params.n_gpu_layers = 999;
+        state->weights_on_gpu = true;
+    }
     model_params.load_mode = options.value("mmap", true) ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
     model_params.lazy_mode = LLAMA_LAZY_MODE_OFF;
     const bool mtp = options.value("mtp", false);
@@ -1142,6 +1323,11 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
     // routed banks keep the GGUF layout of the expert store.
     const bool repack = options.value("repack", false);
     model_params.use_extra_bufts = repack;
+    if (windowed && (mtp || gpu || !projector.empty() || repack)) {
+        throw std::invalid_argument("A layer window decodes text on the CPU only: no MTP, GPU mode, images or repacking");
+    }
+    model_params.layer_begin = window_begin;
+    model_params.layer_end = window_end;
     model_params.progress_callback_user_data = &progress_state;
     model_params.progress_callback = [](float value, void *opaque) {
         auto &p = *static_cast<Progress *>(opaque);
@@ -1179,7 +1365,7 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
         model_params.tensor_buft_overrides = overrides.data();
         TensorLoader loader{state->meta.get(),  state->shapes.get(), std::ifstream(path, std::ios::binary),
                             state->store.get(), cancelled_,          progress};
-        loader.total = resident_bytes - expert_options.budget_bytes;
+        loader.total = resident_bytes + device_bytes - expert_options.budget_bytes;
         loader.resident_weights = state->resident_weights.get();
         if (!loader.file) {
             throw std::runtime_error("Cannot read model; check the file provider's access permissions");
@@ -1222,7 +1408,9 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
     params.n_seq_max = 1;
     params.n_threads = threads;
     params.n_threads_batch = threads;
-    params.offload_kqv = false;
+    // Without op_offload the routed products stay where their weights are, in the expert store: GGML would otherwise
+    // copy whole banks to the GPU for prompt batches.
+    params.offload_kqv = weights_device != nullptr;
     params.op_offload = false;
     params.no_perf = false;
     if (gpu) {
@@ -1252,7 +1440,8 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
     if (state->store) {
         params.cb_eval = &ExpertStore::observe;
         params.cb_eval_user_data = state->store.get();
-        if (!state->gpu && expert_options.topk_in_graph && state->hooks.available()) {
+        // The CPU backend's node hook never sees a top-k computed on the GPU.
+        if (!state->gpu && !weights_device && expert_options.topk_in_graph && state->hooks.available()) {
             state->hooks.store = state->store.get();
             state->hooks.update();
             state->store->enable_topk_in_graph();
@@ -1330,6 +1519,16 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
             throw std::runtime_error("MTP batch allocation failed");
         }
     }
+    state->n_layer = llama_model_n_layer(state->model.get());
+    state->windowed = windowed;
+    state->window_begin = window_begin;
+    state->window_end = window_end < 0 ? state->n_layer : window_end;
+    state->window_head = state->window_end == state->n_layer;
+    state->stage_width = static_cast<size_t>(llama_model_n_embd_out(state->model.get()));
+    if (!state->window_head) {
+        // every row's residual streams go to the next device; nothing here computes logits
+        llama_set_embeddings_nextn(state->context.get(), true, false);
+    }
     state->batch.reset(llama_batch_ext_init(state->context.get()));
     if (!state->batch) {
         throw std::runtime_error("Batch allocation failed");
@@ -1376,6 +1575,10 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
                    {"expert_streaming", state->store ? state->store->configuration() : Json(nullptr)},
                    {"resident_weights", state->resident_weights ? state->resident_weights->statistics(false) : Json(nullptr)},
                    {"threadpool", pool_info},
+                   {"gpu_weights", weights_device ? Json{{"device", ggml_backend_dev_description(weights_device)},
+                                                         {"device_bytes", device_bytes},
+                                                         {"lookahead_host_copy_bytes", state->store->host_copy_bytes()}}
+                                                  : Json(nullptr)},
                    {"cpu_variant", cpu_variant},
                    {"cpu_features", features_json(cpu_features())},
                    {"mtp", mtp},
@@ -1385,8 +1588,14 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
                                        : Json(nullptr)},
                    {"steering", false},
                    // Every accepted architecture applies the control-vector adapter to its block outputs (qwen4exp to
-                   // each hyper-connection stream, patch 0004).
-                   {"steering_supported", true},
+                   // each hyper-connection stream, patch 0004); a layer window holds only some of those blocks.
+                   {"steering_supported", !windowed},
+                   {"layer_window", windowed ? Json{{"begin", state->window_begin},
+                                                    {"end", state->window_end},
+                                                    {"layers", state->n_layer},
+                                                    {"output_head", state->window_head},
+                                                    {"stream_floats", state->stage_width}}
+                                             : Json(nullptr)},
                    // Qwen-style templates switch reasoning with this variable; others have no thinking mode.
                    {"thinking_supported", state->chat_template.find("enable_thinking") != std::string::npos},
                    {"model_sha256", options.value("model_sha256", Json(nullptr))},
@@ -1415,6 +1624,15 @@ Json Engine::generate(const Json &request, const Emit &emit) {
         throw std::runtime_error("Load a model first");
     }
     auto &s = *state_;
+    // A coordinator evaluates every batch in its layer window, then the other devices' stages (set_pipeline).
+    std::shared_ptr<Pipeline> pipeline;
+    {
+        std::lock_guard lock(pipeline_mutex_);
+        pipeline = pipeline_;
+    }
+    if (!s.window_head && !pipeline) {
+        throw std::runtime_error("This load holds only part of the model's layers and its cluster is not connected");
+    }
     const auto start = Clock::now();
     const auto memory_before = process_memory();
     const int pool_changes_before = s.pool_changes;
@@ -1503,8 +1721,8 @@ Json Engine::generate(const Json &request, const Emit &emit) {
     int routing_keep = 0, routing_max_rank = 0;
     if (request.contains("cache_routing") && !request.at("cache_routing").is_null()) {
         const Json &value = request.at("cache_routing");
-        if (!s.store) {
-            throw std::invalid_argument("cache_routing needs expert streaming");
+        if (!s.store || s.weights_on_gpu) {
+            throw std::invalid_argument("cache_routing needs expert streaming on the CPU (not gpu_weights)");
         }
         if (s.draft || !replay.empty() || lookup_max > 0) {
             throw std::invalid_argument("cache_routing applies to plain single-token decoding only");
@@ -1532,6 +1750,14 @@ Json Engine::generate(const Json &request, const Emit &emit) {
         if (s.batch_size < lookup_max + 1 || llama_n_rs_seq(s.context.get()) < static_cast<uint32_t>(lookup_max + 1)) {
             throw std::invalid_argument("prompt_lookup needs batch and rollback_slots of at least prompt_lookup + 1");
         }
+    }
+    // The stages after this window see residual streams, token IDs and positions only: no image embeddings, saved
+    // states, adapters, multi-row verification or logits on this device.
+    if (pipeline && (has_media || s.draft || !replay.empty() || lookup_max > 0 || session || !forced.empty() ||
+                     !logits_path.empty() || routing_max_rank > 0 || request.value("capture_logits", false) ||
+                     (request.contains("steering") && !request.at("steering").is_null()))) {
+        throw std::invalid_argument("A cluster decodes text only: no images, saved sessions, steering, prompt lookup, "
+                                    "verification replay, forced text, logit capture or cache routing");
     }
     const auto prompt = render_chat(s.chat_template, input.messages, thinking,
                                     piece(vocab, llama_vocab_bos(vocab)), piece(vocab, llama_vocab_eos(vocab)));
@@ -1813,6 +2039,16 @@ Json Engine::generate(const Json &request, const Emit &emit) {
         llama_memory_clear(llama_get_memory(s.context.get()), true);
     }
     s.resident_valid = false;
+    // Every stage continues the same prefix; one that cannot (a node restarted, or missed a cancelled batch) makes
+    // all of them rebuild it.
+    const Json pipeline_sampling = {{"temperature", temperature}, {"seed", seed}};
+    if (pipeline && !pipeline->begin(pipeline_sampling, static_cast<int>(reused))) {
+        reused = 0;
+        llama_memory_clear(llama_get_memory(s.context.get()), true);
+        if (!pipeline->begin(pipeline_sampling, 0)) {
+            throw std::runtime_error("A cluster node could not clear its state");
+        }
+    }
     // The expert cache stays warm across requests; per-request counters reset here and in-flight
     // speculative reads are drained on every exit path.
     struct RequestScope {
@@ -1862,12 +2098,30 @@ Json Engine::generate(const Json &request, const Emit &emit) {
         }
         return idx;
     };
+    // With a pipeline, this window's residual streams go through the other stages; the last one samples the last
+    // row of the prompt's final batch and of every decoded token, exactly where llama_sampler_sample runs otherwise.
+    Pipeline::Output remote;
+    double pipeline_ms = 0;
     auto evaluate = [&](const llama_token *ids, int length, int position) {
         llama_batch_ext_clear(s.batch.get());
         for (int i = 0; i < length; ++i) {
-            add(s.batch.get(), ids[i], position + i, i == length - 1);
+            add(s.batch.get(), ids[i], position + i, !pipeline && i == length - 1);
         }
-        return run(s.context.get(), s.batch.get());
+        if (!run(s.context.get(), s.batch.get())) {
+            return false;
+        }
+        if (!pipeline) {
+            return true;
+        }
+        const float *streams = llama_get_embeddings_nextn(s.context.get());
+        if (!streams) {
+            throw std::runtime_error("The layer window produced no residual streams");
+        }
+        const auto handed = Clock::now();
+        remote = pipeline->forward(position, ids, length, streams, s.stage_width, position >= count,
+                                   position + length >= count, hash_logits);
+        pipeline_ms += milliseconds(handed);
+        return !cancelled_;
     };
     // MTP pairing follows llama.cpp draft-mtp: the head sees token p with the target hidden state of
     // position p-1; pending_h carries the last hidden row across batches.
@@ -2302,16 +2556,20 @@ Json Engine::generate(const Json &request, const Emit &emit) {
                 break;
             }
             const size_t vocab_bytes = static_cast<size_t>(llama_vocab_n_tokens(vocab)) * sizeof(float);
+            if (pipeline && (remote.token < 0 || remote.token >= llama_vocab_n_tokens(vocab))) {
+                throw std::runtime_error("The cluster's last stage returned no valid token");
+            }
             if (hash_logits) {
-                const float *logits = llama_get_logits_ith(s.context.get(), -1);
-                logits_hashes.push_back(hash_sha256_hex(logits, vocab_bytes));
+                logits_hashes.push_back(pipeline ? remote.logits_sha256
+                                                 : hash_sha256_hex(llama_get_logits_ith(s.context.get(), -1), vocab_bytes));
             }
             if (logits_file.is_open()) {
                 logits_file.write(reinterpret_cast<const char *>(llama_get_logits_ith(s.context.get(), -1)),
                                   static_cast<std::streamsize>(vocab_bytes));
                 ++logits_rows;
             }
-            const auto token = forced.empty() ? llama_sampler_sample(sampler.get(), s.context.get(), -1) : forced[i];
+            const auto token = pipeline ? remote.token
+                               : forced.empty() ? llama_sampler_sample(sampler.get(), s.context.get(), -1) : forced[i];
             if (!push(token)) {
                 break;
             }
@@ -2393,6 +2651,8 @@ Json Engine::generate(const Json &request, const Emit &emit) {
     if (s.store) {
         s.store->set_decode_phase(false);
     }
+    // The other devices' own counters for this request, while their stage state is still this request's.
+    const Json node_statistics = pipeline && !cancelled_ ? pipeline->finish() : Json(nullptr);
     if (reason == "length" && limit < maximum && static_cast<int>(generated.size()) >= limit) {
         reason = "context"; // the window filled before max_tokens
     }
@@ -2510,7 +2770,10 @@ Json Engine::generate(const Json &request, const Emit &emit) {
         {"diagnostic_logits_sha256", logits_hashes},
         {"forced_tokens", forced.empty() ? Json(nullptr) : Json(forced.size())},
         {"diagnostic_logits_rows", logits_path.empty() ? Json(nullptr) : Json(logits_rows)},
-        {"vocabulary_size", llama_vocab_n_tokens(vocab)}};
+        {"vocabulary_size", llama_vocab_n_tokens(vocab)},
+        // Wall time from handing a batch's streams on until the last stage answered, prompt and answer together.
+        {"cluster", pipeline ? Json{{"remote_ms", pipeline_ms}, {"stages", pipeline->statistics()}, {"nodes", node_statistics}}
+                             : Json(nullptr)}};
     // The context keeps this turn's state when it holds exactly the prompt and the evaluated answer: an answer that
     // ended at the output limit has its last token sampled but not evaluated; EOS is never part of the answer.
     if (reusable && prefill_complete && reason != "cancelled" && !cancelled_) {
@@ -2592,6 +2855,143 @@ Json Engine::generate(const Json &request, const Emit &emit) {
     }
     if (session) {
         result["session"] = session_info;
+    }
+    return result;
+}
+
+size_t Engine::stage_width() const {
+    return state_ ? state_->stage_width : 0;
+}
+
+Json Engine::stage_statistics() const {
+    if (!state_) {
+        return nullptr;
+    }
+    return {{"expert_cache", state_->store ? state_->store->statistics() : Json(nullptr)}, {"memory", process_memory()},
+            {"positions", state_->stage_past}};
+}
+
+bool Engine::stage_begin(const Json &sampling, int reused) {
+    if (!state_) {
+        throw std::runtime_error("Load a model first");
+    }
+    auto &s = *state_;
+    if (!s.windowed) {
+        throw std::invalid_argument("Cluster stages need a load with layer_window");
+    }
+    if (reused < 0 || reused >= s.context_size) {
+        throw std::invalid_argument("reused positions outside the loaded context");
+    }
+    if (reused > 0 && reused != s.stage_past) {
+        return false;
+    }
+    if (s.stage_open && s.store) {
+        s.store->set_decode_phase(false);
+        s.store->end_request();
+    }
+    s.stage_open = false;
+    if (reused == 0) {
+        llama_memory_clear(llama_get_memory(s.context.get()), true);
+        s.stage_past = 0;
+    }
+    if (s.window_head) {
+        // The same chain generate() builds, so the coordinator's request samples as it would on one device.
+        const int seed = integer(sampling, "seed", 42, 0, 2147483647);
+        const double temperature = sampling.value("temperature", 0.0);
+        if (!std::isfinite(temperature) || temperature < 0 || temperature > 2) {
+            throw std::invalid_argument("temperature must be in [0, 2]");
+        }
+        s.stage_sampler.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        if (temperature == 0) {
+            llama_sampler_chain_add(s.stage_sampler.get(), llama_sampler_init_greedy());
+        } else {
+            llama_sampler_chain_add(s.stage_sampler.get(), llama_sampler_init_top_k(20));
+            llama_sampler_chain_add(s.stage_sampler.get(), llama_sampler_init_top_p(0.95f, 1));
+            llama_sampler_chain_add(s.stage_sampler.get(), llama_sampler_init_temp(static_cast<float>(temperature)));
+            llama_sampler_chain_add(s.stage_sampler.get(), llama_sampler_init_dist(seed));
+        }
+    }
+    if (s.store) {
+        s.store->begin_request();
+    }
+    s.stage_open = true;
+    s.stage_decode = false;
+    return true;
+}
+
+Engine::StageResult Engine::stage_forward(const StageStep &step) {
+    if (!state_) {
+        throw std::runtime_error("Load a model first");
+    }
+    auto &s = *state_;
+    if (!s.stage_open) {
+        throw std::runtime_error("No cluster request is open on this node");
+    }
+    if (step.count <= 0 || step.count > s.batch_size || !step.tokens) {
+        throw std::invalid_argument("A stage batch must hold 1..batch tokens");
+    }
+    if (step.position != s.stage_past || step.position + step.count > s.context_size) {
+        throw std::runtime_error("The node's state does not continue at this batch's position");
+    }
+    if ((s.window_begin > 0) != (step.streams != nullptr)) {
+        throw std::invalid_argument(s.window_begin > 0 ? "This layer window needs the residual streams"
+                                                       : "The window at layer 0 starts from tokens, not streams");
+    }
+    if ((step.sample || step.hash_logits) && !s.window_head) {
+        throw std::invalid_argument("Only the window with the output head samples");
+    }
+    const auto *vocab = llama_model_get_vocab(s.model.get());
+    const int vocab_size = llama_vocab_n_tokens(vocab);
+    llama_batch_ext_clear(s.batch.get());
+    for (int i = 0; i < step.count; ++i) {
+        if (step.tokens[i] < 0 || step.tokens[i] >= vocab_size) {
+            throw std::invalid_argument("Stage token outside the vocabulary");
+        }
+        const int idx = llama_batch_ext_add_token(s.batch.get(), 0, step.tokens[i]);
+        const llama_pos pos = step.position + i;
+        // Every batch's last row is an output where the window holds the head, as generate() marks it.
+        const bool output = s.window_head && i == step.count - 1;
+        if (idx < 0 || !llama_batch_ext_set_pos(s.batch.get(), idx, &pos) ||
+            (output && !llama_batch_ext_set_output_logits(s.batch.get(), idx, true)) ||
+            (step.streams && !llama_batch_ext_set_embd_token(s.batch.get(), idx,
+                                                             {step.streams + static_cast<size_t>(i) * s.stage_width, 1, s.stage_width}))) {
+            throw std::runtime_error("Invalid stage batch");
+        }
+    }
+    if (step.decode && !s.stage_decode && s.store) {
+        s.store->set_decode_phase(true);
+        s.stage_decode = true;
+    }
+    // Until this batch completes the node's state is unknown to the coordinator: a failure or a cancellation leaves
+    // it to be rebuilt.
+    const int past = s.stage_past;
+    s.stage_past = -1;
+    s.fit_threads();
+    const auto begin = Clock::now();
+    const int code = llama_process(s.context.get(), LLAMA_PROCESS_TYPE_DECODE, s.batch.get());
+    StageResult result;
+    result.compute_ms = milliseconds(begin);
+    if (cancelled_) {
+        throw std::runtime_error("Stage cancelled");
+    }
+    if (code != 0 || (s.store && s.store->aborted())) {
+        const auto failure = s.store ? s.store->error() : std::string();
+        throw std::runtime_error(failure.empty() ? "Stage decode failed with code " + std::to_string(code)
+                                                 : "Expert streaming failed: " + failure);
+    }
+    s.stage_past = past + step.count;
+    if (!s.window_head) {
+        result.streams = llama_get_embeddings_nextn(s.context.get());
+        if (!result.streams) {
+            throw std::runtime_error("The layer window produced no residual streams");
+        }
+        return result;
+    }
+    if (step.hash_logits) {
+        result.logits_sha256 = hash_sha256_hex(llama_get_logits_ith(s.context.get(), -1), static_cast<size_t>(vocab_size) * sizeof(float));
+    }
+    if (step.sample) {
+        result.token = llama_sampler_sample(s.stage_sampler.get(), s.context.get(), -1);
     }
     return result;
 }

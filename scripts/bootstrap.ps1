@@ -23,27 +23,32 @@ if (!(git -C $dest status --porcelain)) {
         if ($LASTEXITCODE) { throw "Cannot apply $patch" }
     }
 }
-# The working tree must equal the pinned revision plus exactly the recorded patches. git diff orders files by
-# path, so both sides are compared per file; each file may be changed by one patch only.
-function Split-FileDiffs([string]$text) {
-    $sections = @{}
-    foreach ($section in ($text.Replace("`r`n", "`n") -split '(?m)^(?=diff --git )')) {
-        if (!$section.Trim()) { continue }
-        $header = ($section -split "`n")[0]
-        if ($sections.ContainsKey($header)) { throw "More than one recorded patch changes $header" }
-        $sections[$header] = $section.Trim()
+# The working tree must equal the pinned revision plus exactly the recorded patches, applied in order. They are
+# applied to a temporary index (later patches may change files earlier ones changed); the tree it describes is
+# then compared with the working tree.
+$index = Join-Path ([IO.Path]::GetTempPath()) "eqt-llama-index-$PID"
+$env:GIT_INDEX_FILE = $index
+try {
+    git -C $dest read-tree HEAD
+    if ($LASTEXITCODE) { throw 'Cannot read the pinned tree' }
+    foreach ($patch in $patches) {
+        git -c core.safecrlf=false -C $dest apply --cached $patch
+        if ($LASTEXITCODE) { throw "Recorded patches do not apply in order: $patch" }
     }
-    $sections
+    $expected_tree = git -C $dest write-tree
+} finally {
+    Remove-Item Env:GIT_INDEX_FILE
+    Remove-Item $index -ErrorAction SilentlyContinue
 }
-$expected = Split-FileDiffs (($patches | ForEach-Object { (Get-Content $_ -Raw).TrimEnd() + "`n" }) -join '')
-$actual_diff = Split-FileDiffs ((git -C $dest diff) -join "`n")
-$mismatch = @($expected.Keys + $actual_diff.Keys | Sort-Object -Unique | Where-Object { $expected[$_] -ne $actual_diff[$_] })
+# core.safecrlf: line-ending notices on stderr are not differences.
+$mismatch = @(git -c core.safecrlf=false -C $dest diff --name-only $expected_tree)
 if ($mismatch) { throw "Dependency differs from revision + recorded patches ($($mismatch -join '; ')); record or revert changes explicitly." }
 if (git -C $dest ls-files --others --exclude-standard) { throw 'Dependency has untracked files.' }
 Write-Output "llama.cpp $actual + $($patches.Count) patch(es)"
 
-# Header-only dependencies of the GPU mode (GGML's Vulkan backend), at pinned revisions.
-foreach ($name in 'vulkan_headers', 'spirv_headers') {
+# Source dependencies at pinned revisions: headers of the GPU mode (GGML's Vulkan backend), and the cluster's
+# encryption (Monocypher) and terminal pairing code (QR Code generator).
+foreach ($name in 'vulkan_headers', 'spirv_headers', 'monocypher', 'qrcodegen') {
     $pin = $lock.$name
     $path = Join-Path $root $pin.path
     if (!(Test-Path "$path/.git")) {

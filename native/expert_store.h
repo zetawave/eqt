@@ -99,6 +99,8 @@ struct ExpertOptions {
     // Expert pack (expert_pack.h): routed experts are read from this file, one contiguous page-aligned read per
     // expert, instead of one read per bank from the GGUF. Requires slots.
     std::string pack_path;
+    // The model is loaded as a layer window: banks of other layers are absent, also from a pack built for all of them.
+    bool layer_window = false;
     // With a pack, a demanded single expert is read as this many concurrent parts (whole banks, split by size);
     // speculative reads always read whole experts.
     int pack_split = 1;
@@ -136,7 +138,10 @@ class ExpertStore {
     void set_source_offsets(std::unordered_map<std::string, uint64_t> offsets);
     uint64_t source_offset(const char *name) const;
     void add_bank(ggml_tensor *tensor, uint64_t file_offset);
-    void add_router_tensor(ggml_tensor *tensor);
+    // `bytes`: the tensor's contents when it lives outside host memory (a GPU, gpu_weights); the store then keeps
+    // its own copy of what the lookahead reads.
+    void add_router_tensor(ggml_tensor *tensor, const void *bytes = nullptr);
+    uint64_t host_copy_bytes() const { return host_copy_bytes_; }
     void finalize(int experts_used, float norm_epsilon);
     // Inference phase: GGML scheduler evaluation callback, invoked on the decode thread only.
     static bool observe(ggml_tensor *tensor, bool ask, void *store);
@@ -221,6 +226,7 @@ class ExpertStore {
         const float *mixer_norm = nullptr;       // [streams][width], F32
         const ggml_tensor *mixer_down = nullptr; // streams * width -> rank
         const ggml_tensor *mixer_up = nullptr;   // rank -> streams * width
+        const void *mixer_down_data = nullptr, *mixer_up_data = nullptr; // their data, or the store's host copies
         int streams = 0;
         std::vector<int> prediction;
         std::vector<uint8_t> prediction_rank; // best rank of each predicted expert over the batch rows
@@ -299,8 +305,9 @@ class ExpertStore {
     void setup_slots();
     // Validates the pack against the registered banks and places each bank at its packed offset in the slot.
     void attach_pack();
-    bool ensure(int layer_index, const ggml_tensor *ids);
-    bool check_oracle(int layer_index, const ggml_tensor *ids);
+    // `ids_data`: the selection's bytes, ids->data or a host copy of a selection computed on a GPU.
+    bool ensure(int layer_index, const ggml_tensor *ids, const char *ids_data);
+    bool check_oracle(int layer_index, const ggml_tensor *ids, const char *ids_data);
     void prefetch_oracle(int current_layer);
     // A layer's routing is known: requests its experts and starts the next lookahead.
     bool on_topk(int layer, const ggml_tensor *tensor);
@@ -322,7 +329,7 @@ class ExpertStore {
     static size_t lookahead_width(const Layer &layer);
     // The router input of `layer` computed from one row of residual streams.
     void mix(const Layer &layer, const float *streams, float *out, bool use_gate);
-    void project(const ggml_tensor *weights, const float *x, float *out);
+    void project(const ggml_tensor *weights, const void *data, const float *x, float *out);
     // Prompt batches: makes room for `bytes` more by evicting other layers' resident entries, those whose next
     // use in a layer-ordered sweep lies furthest ahead first, so a layer's whole working set fits the budget.
     void borrow(int layer_index, uint64_t bytes);
@@ -405,6 +412,12 @@ private:
     int predict_layer_ = -1;
     int64_t predict_rows_ = 0;
     std::vector<float> predict_input_;
+    // gpu_weights: host copies of graph nodes in device memory (a selection, a layer's output streams) and of the
+    // weights the lookahead reads.
+    std::vector<uint8_t> ids_host_;
+    std::vector<float> rows_host_;
+    std::vector<std::unique_ptr<uint8_t[]>> host_copies_;
+    uint64_t host_copy_bytes_ = 0;
     std::atomic<int> inflight_jobs_{0};
     bool stopping_ = false;
     std::atomic<uint32_t> demand_signal_{0};   // incremented per queued demand job, the awake threads' wake word

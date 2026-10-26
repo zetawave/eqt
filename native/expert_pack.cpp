@@ -184,18 +184,22 @@ PackHeader read_pack_header(const std::string &path, bool whole_file) {
     return header;
 }
 
-void check_pack_matches(const PackHeader &pack, const PackHeader &expected) {
+void check_pack_matches(const PackHeader &pack, const PackHeader &expected, bool subset) {
     if (pack.source_size != expected.source_size) {
         throw std::runtime_error("Expert pack was built from another file (size " + std::to_string(pack.source_size) +
                                  ", model " + std::to_string(expected.source_size) + ")");
     }
-    if (pack.layers.size() != expected.layers.size()) {
+    if (subset ? pack.layers.size() < expected.layers.size() : pack.layers.size() != expected.layers.size()) {
         throw std::runtime_error("Expert pack layer count differs from the model");
     }
-    for (size_t i = 0; i < pack.layers.size(); ++i) {
-        const auto &a = pack.layers[i], &b = expected.layers[i];
-        if (a.layer != b.layer || a.experts != b.experts || a.expert_bytes != b.expert_bytes ||
-            a.data_offset != b.data_offset || a.banks.size() != b.banks.size()) {
+    for (const auto &b : expected.layers) {
+        const auto found = std::find_if(pack.layers.begin(), pack.layers.end(), [&](const PackLayer &a) { return a.layer == b.layer; });
+        if (found == pack.layers.end()) {
+            throw std::runtime_error("Expert pack lacks layer " + std::to_string(b.layer));
+        }
+        const auto &a = *found;
+        if (a.experts != b.experts || a.expert_bytes != b.expert_bytes || (!subset && a.data_offset != b.data_offset) ||
+            a.banks.size() != b.banks.size()) {
             throw std::runtime_error("Expert pack layer " + std::to_string(b.layer) + " differs from the model");
         }
         for (size_t j = 0; j < a.banks.size(); ++j) {

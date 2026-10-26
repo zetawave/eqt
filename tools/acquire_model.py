@@ -177,13 +177,15 @@ def acquire_to_device(manifest_path, remote_directory, serial=None):
     print(f"Acquired {final}: {size} bytes, SHA-256 {device_hash} (stream and device verified)")
 
 
-def push_to_app(manifest_path, local, package, model_id, serial=None, segment=256 * 1024 * 1024):
+def push_to_app(manifest_path, local, package, model_id, serial=None, segment=256 * 1024 * 1024, device_hash_check=True):
     """Copy a local pinned artifact into an installed debug app's model directory, where the app finds it.
 
     The app's private storage is reachable only through `run-as`, which cannot read the host, so the file goes in
     segments: each is pushed to /data/local/tmp, appended by the app user and confirmed by the device-side size.
     Only the artifact's own size is needed on the device, a transfer resumes after the last confirmed segment,
     and the copy is accepted only when its on-device SHA-256 matches the manifest; the app's marker is then written.
+    Without `device_hash_check` (an explicit owner choice) every segment's size is still confirmed, but the marker
+    is written from the manifest without re-reading the device copy.
     """
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     entry = manifest["files"][0]
@@ -244,11 +246,13 @@ def push_to_app(manifest_path, local, package, model_id, serial=None, segment=25
     device("shell", "rm", "-f", staged)
     buffer.unlink(missing_ok=True)
     print()
-    device_hash = app(f"sha256sum {partial}").stdout.split()[0]
-    if device_hash != digest:
-        raise ValueError("Device-side SHA-256 differs from the manifest; partial file kept for inspection")
+    if device_hash_check:
+        device_hash = app(f"sha256sum {partial}").stdout.split()[0]
+        if device_hash != digest:
+            raise ValueError("Device-side SHA-256 differs from the manifest; partial file kept for inspection")
     app(f"mv {partial} {final} && printf %s {digest} > {marker}")
-    print(f"Installed {package}:{final}: {size} bytes, SHA-256 {device_hash} (device verified)")
+    print(f"Installed {package}:{final}: {size} bytes, " +
+          (f"SHA-256 {digest} (device verified)" if device_hash_check else "device SHA-256 not checked (owner choice)"))
 
 
 if __name__ == "__main__":
@@ -261,11 +265,14 @@ if __name__ == "__main__":
     parser.add_argument("--package", default="org.equity.app")
     parser.add_argument("--model-id", help="Catalog id of the model (the app's files/models/<id> directory)")
     parser.add_argument("--serial")
+    parser.add_argument("--skip-device-hash", action="store_true",
+                        help="With --push-local: confirm segment sizes only and write the app's marker from the manifest")
     args = parser.parse_args()
     if args.push_local:
         if not args.model_id:
             parser.error("--push-local requires --model-id")
-        push_to_app(args.manifest, args.push_local, args.package, args.model_id, args.serial)
+        push_to_app(args.manifest, args.push_local, args.package, args.model_id, args.serial,
+                    device_hash_check=not args.skip_device_hash)
     elif args.adb_stream:
         acquire_to_device(args.manifest, args.adb_stream, args.serial)
     else:
