@@ -17,6 +17,8 @@
 
 struct ggml_tensor;
 struct ggml_backend_buffer_type;
+struct ggml_backend_buffer;
+struct ggml_context;
 
 namespace eqt {
 struct ExpertOptions {
@@ -96,6 +98,9 @@ struct ExpertOptions {
     bool slots = false;
     // With slots: decode does not wait for missing experts before MUL_MAT_ID (see overlap_reads_).
     bool overlap_reads = true;
+    // With slots: resolve MUL_MAT_ID's expert addresses through this store (process-wide CPU backend hooks). An
+    // expert server computes from expert_data() instead and leaves the hooks to an engine in the same process.
+    bool cpu_hooks = true;
     // Expert pack (expert_pack.h): routed experts are read from this file, one contiguous page-aligned read per
     // expert, instead of one read per bank from the GGUF. Requires slots.
     std::string pack_path;
@@ -143,6 +148,24 @@ class ExpertStore {
     void add_router_tensor(ggml_tensor *tensor, const void *bytes = nullptr);
     uint64_t host_copy_bytes() const { return host_copy_bytes_; }
     void finalize(int experts_used, float norm_epsilon);
+    // gpu_weights, after finalize: banks of the same number of experts per layer in `type` (GPU memory), at most
+    // `bytes` in all, beside the routed banks. Single-token graphs read them (llama_model_set_expert_slots) through
+    // "ffn_moe_slots" nodes, which the store rewrites with slot indices once the missing experts are copied in.
+    // Returns each routed bank with its slot bank; none when `bytes` holds fewer slots than one selection.
+    std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> create_gpu_slots(ggml_backend_buffer_type *type,
+                                                                                uint64_t bytes);
+    int gpu_slots() const { return gpu_slots_; }
+    // Expert parallelism (Engine::set_remote_experts): a single-row selection's experts that `remote` assigns to
+    // other devices are not read here and compute as zeros; their input goes to `remote` first. Null clears it.
+    void set_remote(RemoteExperts *remote);
+    // An expert server's row: queues reads of the experts not resident; expert_data() waits for each.
+    bool load_selection(int layer, const int32_t *experts, int count);
+    // An expert server: speculative reads of experts its coordinator predicts for a later row at `layer`.
+    void prefetch_hint(int layer, const int32_t *experts, int count);
+    // Whether expert `expert` of routed bank `bank` is in memory now (expert_data() would not wait).
+    bool resident(const ggml_tensor *bank, int expert) const;
+    // A failure outside the store (a remote device) that must stop the graph like a failed read.
+    void abort(const std::string &message) { fail(message); }
     // Inference phase: GGML scheduler evaluation callback, invoked on the decode thread only.
     static bool observe(ggml_tensor *tensor, bool ask, void *store);
     // CPU backend node hook (topk_in_graph): computes a pending top-k's argsort on compute thread 0 and runs the
@@ -238,6 +261,15 @@ class ExpertStore {
         std::vector<uint8_t> late_rank;
         bool late_valid = false;
         uint64_t pack_base = 0; // pack offset of expert 0; experts are slot_bytes apart
+        // create_gpu_slots: one device bank per bank above, and which expert each slot holds.
+        std::vector<ggml_tensor *> gpu_banks;
+        std::vector<int> gpu_slot_of;   // expert -> slot, -1 when not on the GPU
+        std::vector<int> gpu_expert_in; // slot -> expert, -1 when empty
+        std::vector<uint64_t> gpu_used; // slot -> last selection (gpu_clock_)
+        // set_remote: experts other devices compute, and those of the current single-row selection (computed here as
+        // zeros until the next one).
+        std::vector<uint8_t> remote, zeroed;
+        std::vector<int> zeroed_list;
     };
     // One contiguous read of experts [first, first + count) of banks [bank, bank + banks); bit i of `members`
     // marks expert first + i as loaded by this read (other experts in the range are resident and re-read
@@ -277,6 +309,9 @@ class ExpertStore {
         uint64_t peak_resident_bytes = 0;
         // Cache-aware routing: decoded layers it ranked, and selected experts that came from beyond the native top-k.
         uint64_t routing_layers = 0, routing_substituted = 0;
+        uint64_t gpu_slot_hits = 0, gpu_slot_misses = 0, gpu_upload_bytes = 0;
+        uint64_t remote_rows = 0, remote_experts = 0;
+        double gpu_upload_ms = 0;
     };
     // Read queues in service order (read_priority); without it speculative reads all use queue_next.
     enum Queue { queue_demand, queue_next, queue_after, queue_count };
@@ -294,6 +329,7 @@ class ExpertStore {
 
     static const void *expert_address(const ggml_tensor *weights, int64_t expert, void *store);
     static bool expert_ready(const ggml_tensor *weights, int64_t expert, void *store);
+    static bool expert_skip(const ggml_tensor *weights, int64_t expert, void *store);
     const BankRef *bank_of(const ggml_tensor *weights) const;
     bool layer_ready(const BankRef &ref, int64_t expert) const;
     void wait_bank(const BankRef &ref, int expert) const;
@@ -311,6 +347,9 @@ class ExpertStore {
     void prefetch_oracle(int current_layer);
     // A layer's routing is known: requests its experts and starts the next lookahead.
     bool on_topk(int layer, const ggml_tensor *tensor);
+    // The same at a layer's "ffn_moe_slots" node, then the selected experts are copied into GPU slots and the node
+    // is rewritten with their slot indices.
+    bool on_slots(int layer, ggml_tensor *node);
     // Reorders a decoded row's router ranking in place for cache-aware routing (set_cache_routing).
     void promote_cached(Layer &layer, const ggml_tensor *topk);
     // The reordering itself, on ranks [0, max_rank) of `layer`: returns how many experts it moved into the top-k,
@@ -418,6 +457,19 @@ private:
     std::vector<float> rows_host_;
     std::vector<std::unique_ptr<uint8_t[]>> host_copies_;
     uint64_t host_copy_bytes_ = 0;
+    ggml_context *gpu_meta_ = nullptr;          // the slot banks' tensors
+    ggml_backend_buffer *gpu_buffer_ = nullptr; // their device memory
+    int gpu_slots_ = 0;
+    uint64_t gpu_clock_ = 0;
+    std::vector<int32_t> slot_ids_;
+    int gpu_zero_slot_ = -1; // a slot of zeros, for remote experts
+    RemoteExperts *remote_ = nullptr;
+    std::unique_ptr<uint8_t[]> zero_bank_; // one expert of zeros in every bank's layout
+    std::vector<float> remote_input_, remote_logits_;
+    std::vector<int> hint_;
+    std::vector<uint8_t> hint_ranks_;
+    // A row's selection was handed to remote_: marks its remote experts as zeros and dispatches them.
+    bool dispatch_remote(int layer, const ggml_tensor *selection, const int32_t *experts);
     std::atomic<int> inflight_jobs_{0};
     bool stopping_ = false;
     std::atomic<uint32_t> demand_signal_{0};   // incremented per queued demand job, the awake threads' wake word
@@ -463,6 +515,7 @@ private:
     std::vector<BankRef> bank_index_; // sorted by tensor; read-only once finalized
     void (*set_expert_address_)(const void *(*)(const ggml_tensor *, int64_t, void *), void *) = nullptr;
     void (*set_expert_ready_)(bool (*)(const ggml_tensor *, int64_t, void *), void *) = nullptr;
+    void (*set_expert_skip_)(bool (*)(const ggml_tensor *, int64_t, void *), void *) = nullptr;
     // Small batches do not wait for missing experts in ensure(): MUL_MAT_ID computes ready experts first and its
     // compute threads wait only for the banks they read, so reads overlap with the layer's other work.
     bool overlap_reads_ = false;

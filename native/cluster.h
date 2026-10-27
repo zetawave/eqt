@@ -16,6 +16,7 @@
 // other side's identity, and the ephemeral exchange gives every session fresh keys.
 
 #include "engine.h"
+#include "expert_server.h"
 
 #include <array>
 #include <atomic>
@@ -161,6 +162,10 @@ class NodeServer {
     void stop();
     // The current one-time offer; a successful pairing replaces its secret.
     PairingOffer offer();
+    // The port start() got: the configured one, or the next free one.
+    int port() const;
+    // Addresses listed first in later offers (an adb reverse tunnel set up for the port start() got).
+    void set_extra_endpoints(std::vector<Endpoint> endpoints);
     Json status() const;
     std::vector<Peer> paired() const;
     void forget(const std::string &peer_id);
@@ -176,6 +181,9 @@ class NodeServer {
     void save_peers() const;
     void emit(const Json &event) const;
     Json load_window(Link &link, const Json &request);
+    Json load_experts(const Json &request);
+    // One row's experts for the coordinator (expert parallelism), answered on the reader thread at once.
+    void serve_experts(Link &link, const Json &header, const std::vector<uint8_t> &payload, std::vector<float> &out);
 
     Config config_;
     Identity identity_;
@@ -196,6 +204,7 @@ class NodeServer {
     std::chrono::steady_clock::time_point idle_since_{};
     bool idle_ = false;       // no session uses engine_
     int loaded_cache_mib_ = 0;
+    std::shared_ptr<ExpertServer> experts_; // guarded by engine_mutex_
 };
 
 // The coordinator's remote stages.
@@ -229,6 +238,52 @@ class RemotePipeline : public Pipeline {
     std::string self_name_;
     std::vector<std::unique_ptr<Remote>> remotes_;
     std::atomic<bool> cancelled_{false};
+};
+
+// Expert parallelism: the device that computes `expert` of `layer` for single decoded rows. shares[0] is the
+// coordinator's fraction of every layer's experts, then each helper's in order; a fixed hash of (layer, expert)
+// assigns them, so coordinator and helpers agree without exchanging lists.
+int expert_owner(int layer, int expert, const std::vector<double> &shares);
+
+// The coordinator's helpers for expert parallelism: while the coordinator computes its share of a decoded row's
+// experts, each helper computes its own. One request (the row's input and the helper's experts with their routing
+// weights) and one reply (their weighted sum) per MoE layer and helper, both a row of floats.
+class ExpertPeers : public RemoteExperts {
+  public:
+    struct Helper {
+        Peer node;
+        double share = 0; // of every layer's experts
+        Json options;     // the expert server's: cache cap, I/O
+    };
+    // Connects to every helper and loads its expert server in parallel; wait() returns when all are ready.
+    ExpertPeers(const Identity &self, std::string self_name, std::string model_sha256, std::vector<Helper> helpers,
+                double weights_scale, std::function<void(const Json &)> progress);
+    ~ExpertPeers() override;
+    void wait();
+
+    bool remote(int layer, int expert) const override;
+    void dispatch(int layer, const int32_t *selected, int count, const float *input, size_t width, const float *logits,
+                  size_t n_expert) override;
+    bool collect(int layer, float *out, size_t width) override;
+    std::string error() const override { return error_; }
+    void hint(int layer, const int *experts, size_t count) override;
+
+    // Round trips of `bytes`-byte payloads each way, per helper: median and 90th percentile in milliseconds.
+    Json measure_links(int count, size_t bytes);
+    // Per helper: requests, experts, the coordinator's wait for replies and the helper's own statistics.
+    Json statistics();
+
+  private:
+    struct Remote;
+    Identity self_;
+    std::string self_name_, model_sha256_;
+    double weights_scale_ = 0;
+    std::vector<double> shares_;
+    std::vector<std::unique_ptr<Remote>> remotes_;
+    std::vector<size_t> pending_; // helpers sent the current row
+    std::vector<double> probabilities_;
+    std::atomic<bool> failed_{false};
+    std::string error_;
 };
 
 // First contact with a node from its offer: authenticates it, proves the secret and returns the paired node

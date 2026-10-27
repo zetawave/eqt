@@ -1,5 +1,20 @@
 # Progress — 2026-10-06
 
+## Linked devices on Flash-Next: expert parallelism and a PC GPU node — 2026-10-27
+
+- **Built (patch 0009, opt-in):**
+  - Expert parallelism: helpers compute their hashed share of each decoded row's experts while the coordinator computes the rest, with read-ahead hints from its lookahead. The coordinator skips their products (`ggml_cpu_set_expert_skip`).
+  - `ExpertServer` (CPU, or CUDA slots with pinned asynchronous copies).
+  - `gpu_weights` and GPU expert slots for a computer's node.
+  - Unbuffered expert reads on Windows. `eqt-node --gpu`; the adb tunnel follows the node's actual port.
+  - App planner and Devices screen know a node's GPU.
+- **Checks:** the CPU cluster check is still 12/12 bitwise. Expert parallelism matches one process up to summation order (max logit difference 0.006 of 1.2; 15/25 rows bitwise); the CUDA expert server differs by 0.041. Patch set verified by `bootstrap.ps1` (9 patches).
+- **Measured:**
+  - S24+ alone 2.88–3.04 tok/s; PC alone 2.82 with direct reads (1.95 buffered).
+  - S24+ with the PC computing half of the experts: 2.13 (CPU helper) and 2.25 (GPU helper). PC coordinator with the phone helping: 1.64.
+  - adb's 1.4–2.3 ms round trip, paid 48 times per token, caps the gain at about +5% even with a perfect helper. NCM tethering is unavailable on the S24+ and RNDIS did not come up on Windows. D043.
+- **Device setting:** the S24+ stays awake on USB (`svc power stayon usb`), as the owner asked.
+
 ## Flash-Next and five tokens/s: cache-aware routing and the GPU gate — 2026-10-26
 
 - **Floors of the exact path (arithmetic from existing records).** At the 1,792 MiB cache, exact routing needs about 420 MB/token of expert reads in short answers and about 490 MB in long natural ones, even with perfect prediction and zero wasted speculation. At the measured 2.4–2.9 GB/s UFS ceiling, that is 175–205 ms/token of storage alone. Compute is about 230 ms/token on a cool phone and more when throttled. The known-route oracle (perfect future routes, 2026-10-23) gave only +15%. Exact single-token decoding of this artifact cannot reach 5 tokens/s on this phone; every earlier lever was worth 1–5%, below run-to-run drift.

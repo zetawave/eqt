@@ -1058,3 +1058,38 @@ runs as a foreground service. A locked phone cannot start sharing until its owne
 **Not decided yet.** Whether the cluster beats one device on Flash-Next: device-to-device measurements follow.
 Prompt pipelining across stages, a CUDA path for a PC node, and rediscovery after an address change are open.
 Design: [cluster.md](cluster.md).
+
+## D043: Linked devices on Flash-Next — expert parallelism is exact but no faster over USB — 2026-10-27
+
+**What was built** (patch 0009, all inactive unless set):
+- Expert parallelism. A coordinator runs every layer. Each helper computes its share of every decoded row's routed
+  experts, assigned by a fixed hash of (layer, expert). The coordinator's store neither reads nor computes those
+  experts (`ggml_cpu_set_expert_skip`; a zero slot on a GPU). It sends their input and routing weights as soon as
+  the router has chosen, and a CPU node after the local experts (`ffn_moe_remote`) adds the helpers' sums. The
+  router logits are computed apart and kept as an output, because an in-place softmax overwrote them. The
+  lookahead's predictions go to the helpers as read-ahead hints. `ExpertServer` holds only a GGUF's routed banks:
+  CPU, or CUDA slots with pinned asynchronous copies.
+- `gpu_weights` (a computer's node): shared weights and activations on the GPU, experts in the CPU store.
+  GPU expert slots replace routed banks in single-row graphs. Unbuffered expert reads on Windows (`direct_io`).
+
+**Exactness.** Against one process on the `qwen4exp` fixture, with forced tokens: max logit difference 0.006 on a
+scale of 1.2, 15/25 rows bitwise (summation order only). With a CUDA expert server: 0.041 (the GPU's kernels).
+Routing, weights and sampling are unchanged. Flash-Next answers matched across runs.
+
+**Measured** (`results/2026-10-27/galaxy/expert-parallel-s24-pc.json`; short runs, not sustained):
+- S24+ alone 2.88–3.04 tok/s; PC alone 2.42–2.82 (GPU shared weights, direct reads; 1.95 with buffered reads).
+- S24+ coordinator, PC computing half of the experts: 2.13 (CPU helper), 2.25 (GPU helper, 88% of its experts
+  already in VRAM). PC coordinator, S24+ computing half: 1.64. Layer pipeline (D042): 2.14–2.22.
+- The phone's per-op profile shows why. Its expert products fall from 159 to 88 ms/token with a 50% share. It then
+  waits 100 ms/token for the helper, and sending a row costs about 0.35 ms per layer.
+- adb over USB takes 1.4–2.3 ms per 10 KiB round trip (p90 up to 14 ms). That is 48 round trips per token, against
+  about 3.3 ms of expert work per layer on the phone. Even a perfect helper caps the gain at about +5% over adb, or
+  +15–35% at 0.5 ms. Samsung's NCM tethering does not start (the setting was restored), and this Windows build
+  left the RNDIS adapter down.
+- The PC is a weak expert host. Its CPU computes IQ2_XS at about 6.7 GB/s and its disk reads about 1.6 GB/s
+  (88% busy alone). The phone itself is not storage-bound. High PC shares therefore lose: 0.86 tok/s at 85%.
+
+**Decision.** For Flash-Next with one stream, linking this PC does not speed the phone up. Keep layer windows for
+models that do not fit one device (memory relief), and keep expert parallelism opt-in (`expert_parallel`), measured
+per link. It can pay only on a link well under 1 ms per round trip. An Android Open Accessory or WinUSB transport is
+the remaining route to that; it is not started.

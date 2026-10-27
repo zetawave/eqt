@@ -9,6 +9,9 @@ Example (S24+ coordinates, S10 serves the last 8 layers):
       --model files/models/qwen3.8-flash-next-ud-q2kxl/Qwen3.8-Flash-Next-UD-Q2_K_XL.gguf \\
       --request configs/flash-next-stream-request.json --output results/local/cluster-s24-s10
 A PC node is started separately (eqt-node --uri-file FILE); pass it as --pc-node FILE:BEGIN:END.
+
+Expert parallelism instead of layer windows: the coordinator runs every layer and each helper computes its share of
+every decoded row's experts. --expert-pc FILE:SHARE names a running eqt-node, --expert-node SERIAL:SHARE a phone.
 """
 
 import argparse
@@ -75,6 +78,8 @@ def main():
     parser.add_argument("--node", action="append", default=[], help="SERIAL:BEGIN:END of a phone node (in layer order)")
     parser.add_argument("--node-model", help="Model path on the nodes (default: --model)")
     parser.add_argument("--pc-node", action="append", default=[], help="URI_FILE:BEGIN:END of a running eqt-node")
+    parser.add_argument("--expert-pc", action="append", default=[], help="URI_FILE:SHARE of a running eqt-node")
+    parser.add_argument("--expert-node", action="append", default=[], help="SERIAL:SHARE of a phone helper")
     parser.add_argument("--model", required=True, help="App-relative model path on the coordinator")
     parser.add_argument("--request", required=True)
     parser.add_argument("--output", required=True)
@@ -91,7 +96,7 @@ def main():
         request["max_tokens"] = args.max_tokens
     # Android 15+ blocks the network of an app's user while the app is in the background; run-as tools share that
     # user, so Equity is brought to the foreground (the app itself holds a foreground service while it serves).
-    for serial in [args.coordinator] + [spec.split(":")[0] for spec in args.node]:
+    for serial in [args.coordinator] + [spec.split(":")[0] for spec in args.node + args.expert_node]:
         adb("shell", "am", "start", "-n", f"{PACKAGE}/.MainActivity", serial=serial, check=False)
     coordinator = Runner("android", serial=args.coordinator, run_as=PACKAGE)
     hashes = coordinator.stage(["eqt-bench"])
@@ -100,8 +105,20 @@ def main():
     if app_shell(args.coordinator, f"test -f {pack} && echo yes", check=False).stdout.strip() == "yes":
         request["load"]["expert_pack"] = f"../../{pack}"
 
-    stages, started = [], []
+    stages, helpers, started = [], [], []
     try:
+        for spec in args.expert_node:
+            serial, share = spec.split(":")
+            uri, node_sha = start_node(serial, args.node_model or args.model, f"Node-{serial[-4:]}", args.node_threads)
+            if node_sha != sha:
+                raise RuntimeError(f"{serial} holds another model ({node_sha})")
+            started.append(serial)
+            helpers.append({"pair_uri": uri, "share": float(share), "device": serial})
+        for spec in args.expert_pc:
+            path, share = spec.rsplit(":", 1)
+            helpers.append({"pair_uri": Path(path).read_text(encoding="utf-8").strip(), "share": float(share), "device": "pc"})
+        if helpers and (args.node or args.pc_node):
+            raise ValueError("Use layer windows or expert parallelism, not both")
         for spec in args.node:
             serial, begin, end = spec.split(":")
             uri, node_sha = start_node(serial, args.node_model or args.model, f"Node-{serial[-4:]}", args.node_threads)
@@ -115,7 +132,8 @@ def main():
                            "device": "pc"})
         stages.sort(key=lambda stage: stage["window"][0])
         record = {"request": args.request, "model_sha256": sha, "stages": [
-            {"device": s["device"], "window": s["window"]} for s in stages], "artifacts": hashes}
+            {"device": s["device"], "window": s["window"]} for s in stages],
+            "experts": [{"device": h["device"], "share": h["share"]} for h in helpers], "artifacts": hashes}
         if args.reference:
             started_at = time.time()
             record["reference"] = coordinator.run("eqt-bench", args.model, request, output)[1]
@@ -127,8 +145,11 @@ def main():
         if args.node_cache_mib:
             tuning["max_cache_mib"] = args.node_cache_mib
         clustered["cluster"] = {"state": "coordinator-state", "name": "Coordinator", "model_sha256": sha,
-                                "node_options": tuning,
-                                "stages": [{"pair_uri": s["pair_uri"], "window": s["window"]} for s in stages]}
+                                "node_options": tuning}
+        if helpers:
+            clustered["cluster"]["experts"] = [{"pair_uri": h["pair_uri"], "share": h["share"]} for h in helpers]
+        else:
+            clustered["cluster"]["stages"] = [{"pair_uri": s["pair_uri"], "window": s["window"]} for s in stages]
         started_at = time.time()
         run, result = coordinator.run("eqt-bench", args.model, clustered, output, check=False)
         record["cluster_wall_s"] = time.time() - started_at
@@ -145,10 +166,10 @@ def main():
                 "cluster_decode_tps": got.get("decode_tokens_per_second"),
             }
         (output / "cluster-run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
-        print(json.dumps({k: record[k] for k in ("stages", "cluster_returncode") if k in record}, indent=1))
+        print(json.dumps({k: record[k] for k in ("stages", "experts", "cluster_returncode") if k in record}, indent=1))
         if result:
             print("cluster decode tok/s:", result.get("decode_tokens_per_second"), "text:", result.get("text", "")[:200])
-            print(json.dumps(result.get("cluster"), indent=1)[:3000])
+            print(json.dumps(result.get("cluster") or result.get("expert_parallel"), indent=1)[:3000])
         if record.get("comparison"):
             print(json.dumps(record["comparison"], indent=1))
         if run.returncode != 0:

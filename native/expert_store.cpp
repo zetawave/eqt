@@ -7,6 +7,7 @@
 #include <immintrin.h>
 #endif
 
+#include "ggml-alloc.h"
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -19,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -287,12 +289,14 @@ const ggml_backend_buffer_type_i mapped_buffer_type_interface = {
     /* .is_host          = */ [](ggml_backend_buffer_type_t) { return true; },
 };
 
-enum class Node { other, topk, residual, layer_out };
+enum class Node { other, topk, slots, residual, layer_out };
 Node classify(const char *name, int &layer) {
     const char *suffix = nullptr;
     Node kind = Node::other;
     if (std::strncmp(name, "ffn_moe_topk-", 13) == 0) {
         kind = Node::topk, suffix = name + 13;
+    } else if (std::strncmp(name, "ffn_moe_slots-", 14) == 0) {
+        kind = Node::slots, suffix = name + 14;
     } else if (std::strncmp(name, "attn_residual-", 14) == 0) {
         kind = Node::residual, suffix = name + 14;
     } else if (std::strncmp(name, "l_last-", 7) == 0) {
@@ -395,16 +399,14 @@ class SourceFile {
   public:
     SourceFile(const std::string &path, bool direct) : direct_(direct) {
 #ifdef _WIN32
-        if (direct) {
-            throw std::runtime_error("direct_io is not implemented on Windows hosts");
-        }
         const int length = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
         std::wstring wide(length > 0 ? length : 1, L'\0');
         MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wide.data(), length);
+        // Unbuffered reads need sector-aligned offsets, sizes and buffers: the 4 KiB pages read() uses.
         handle_ = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              FILE_FLAG_RANDOM_ACCESS, nullptr);
+                              direct ? FILE_FLAG_NO_BUFFERING : FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (handle_ == INVALID_HANDLE_VALUE) {
-            throw std::runtime_error("Cannot open expert source");
+            throw std::runtime_error(std::string("Cannot open expert source") + (direct ? " unbuffered" : ""));
         }
         LARGE_INTEGER size{};
         GetFileSizeEx(handle_, &size);
@@ -654,6 +656,9 @@ ExpertStore::~ExpertStore() {
     if (set_expert_ready_) {
         set_expert_ready_(nullptr, nullptr);
     }
+    if (set_expert_skip_) {
+        set_expert_skip_(nullptr, nullptr);
+    }
     if (predictor_.joinable()) {
         {
             std::lock_guard lock(predict_mutex_);
@@ -684,6 +689,12 @@ ExpertStore::~ExpertStore() {
     }
     if (arena_) {
         release(arena_, arena_size_);
+    }
+    if (gpu_buffer_) {
+        ggml_backend_buffer_free(gpu_buffer_);
+    }
+    if (gpu_meta_) {
+        ggml_free(gpu_meta_);
     }
 #ifdef _WIN32
     if (map_handle_) {
@@ -1093,6 +1104,10 @@ void ExpertStore::setup_slots() {
     if (!arena_) {
         throw std::runtime_error("Cannot reserve the expert slot arena");
     }
+    if (!options_.cpu_hooks) {
+        set_expert_address_ = nullptr;
+        return;
+    }
     set_expert_address_(&ExpertStore::expert_address, this);
     set_expert_ready_ = reinterpret_cast<decltype(set_expert_ready_)>(
         ggml_backend_reg_get_proc_address(reg, "ggml_cpu_set_expert_ready"));
@@ -1100,6 +1115,18 @@ void ExpertStore::setup_slots() {
         set_expert_ready_(&ExpertStore::expert_ready, this);
         overlap_reads_ = options_.overlap_reads;
     }
+    set_expert_skip_ = reinterpret_cast<decltype(set_expert_skip_)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_cpu_set_expert_skip"));
+    if (set_expert_skip_) {
+        set_expert_skip_(&ExpertStore::expert_skip, this);
+    }
+}
+
+bool ExpertStore::expert_skip(const ggml_tensor *weights, int64_t expert, void *opaque) {
+    const auto &store = *static_cast<const ExpertStore *>(opaque);
+    const BankRef *ref = store.bank_of(weights);
+    return ref && !weights->view_src && expert >= 0 && expert < ref->layer->experts && !ref->layer->zeroed.empty() &&
+           ref->layer->zeroed[expert];
 }
 
 const ExpertStore::BankRef *ExpertStore::bank_of(const ggml_tensor *weights) const {
@@ -1117,6 +1144,9 @@ bool ExpertStore::expert_ready(const ggml_tensor *weights, int64_t expert, void 
     if (!ref || weights->view_src || expert < 0 || expert >= ref->layer->experts) {
         return true;
     }
+    if (!ref->layer->zeroed.empty() && ref->layer->zeroed[expert]) {
+        return true;
+    }
     return store.layer_ready(*ref, expert);
 }
 
@@ -1130,6 +1160,9 @@ const void *ExpertStore::expert_address(const ggml_tensor *weights, int64_t expe
     // A view of a bank (none in the target GGUFs) addresses view_offs bytes into the bank's expert layout.
     const size_t offset = weights->view_src ? weights->view_offs : 0;
     const int64_t e = expert + static_cast<int64_t>(offset / bank.stride);
+    if (e >= 0 && e < it->layer->experts && !it->layer->zeroed.empty() && it->layer->zeroed[e]) {
+        return store.zero_bank_.get() + offset % bank.stride; // another device computes it
+    }
     if (e < 0 || e >= it->layer->experts || !it->layer->entries[e].slot) {
         GGML_ABORT("MUL_MAT_ID read a streamed expert that is not resident");
     }
@@ -1524,7 +1557,15 @@ bool ExpertStore::observe(ggml_tensor *tensor, bool ask, void *opaque) {
                    ggml_nelements(tensor) % lookahead_width(*next) == 0 &&
                    ggml_nelements(tensor) / static_cast<int64_t>(lookahead_width(*next)) <= max_lookahead_rows;
         }
+        if (kind == Node::slots) {
+            const Layer *routed = store.layer_at(layer);
+            return routed && !routed->gpu_banks.empty();
+        }
         if (kind != Node::topk || !store.layer_at(layer) || store.layer_at(layer)->banks.empty()) {
+            return false;
+        }
+        // A single-token selection of a layer with GPU slots is handled at its "ffn_moe_slots" copy.
+        if (!store.layer_at(layer)->gpu_banks.empty() && tensor->ne[1] == 1) {
             return false;
         }
         if (store.topk_in_graph_ && tensor->ne[1] == 1 && tensor->view_src && tensor->view_src->op == GGML_OP_ARGSORT &&
@@ -1555,10 +1596,127 @@ bool ExpertStore::observe(ggml_tensor *tensor, bool ask, void *opaque) {
         }
         return true;
     }
+    if (kind == Node::slots) {
+        return store.on_slots(layer, tensor);
+    }
     if (kind != Node::topk) {
         return true;
     }
     return store.on_topk(layer, tensor);
+}
+
+bool ExpertStore::on_slots(int layer_index, ggml_tensor *node) {
+    if (!on_topk(layer_index, node)) {
+        return false;
+    }
+    auto &layer = *layers_[layer_index];
+    // on_topk read the selection into ids_host_ (the node is in device memory).
+    const auto *experts = reinterpret_cast<const int32_t *>(ids_host_.data());
+    const int64_t count = ggml_nelements(node);
+    slot_ids_.resize(static_cast<size_t>(count));
+    ++gpu_clock_;
+    // The selection's own slots are marked used first, so no expert of it is evicted for another.
+    for (int64_t i = 0; i < count; ++i) {
+        if (const int slot = layer.gpu_slot_of[experts[i]]; slot >= 0) {
+            layer.gpu_used[slot] = gpu_clock_;
+        }
+    }
+    const auto start = Clock::now();
+    for (int64_t i = 0; i < count; ++i) {
+        const int expert = experts[i];
+        if (!layer.zeroed.empty() && layer.zeroed[expert]) {
+            slot_ids_[static_cast<size_t>(i)] = gpu_zero_slot_; // another device computes it
+            continue;
+        }
+        int slot = layer.gpu_slot_of[expert];
+        if (slot >= 0) {
+            ++stats_.gpu_slot_hits;
+        } else {
+            slot = static_cast<int>(std::min_element(layer.gpu_used.begin(), layer.gpu_used.end()) - layer.gpu_used.begin());
+            if (layer.gpu_expert_in[slot] >= 0) {
+                layer.gpu_slot_of[layer.gpu_expert_in[slot]] = -1;
+            }
+            for (size_t bank = 0; bank < layer.banks.size(); ++bank) {
+                // Waits for the expert's read like a CPU product would.
+                const void *bytes = expert_data(layer.banks[bank].tensor, expert);
+                if (aborted_.load()) {
+                    return false;
+                }
+                ggml_backend_tensor_set(layer.gpu_banks[bank], bytes, static_cast<size_t>(slot) * layer.banks[bank].stride,
+                                        layer.banks[bank].stride);
+                stats_.gpu_upload_bytes += layer.banks[bank].stride;
+            }
+            layer.gpu_slot_of[expert] = slot;
+            layer.gpu_expert_in[slot] = expert;
+            ++stats_.gpu_slot_misses;
+        }
+        layer.gpu_used[slot] = gpu_clock_;
+        slot_ids_[static_cast<size_t>(i)] = slot;
+    }
+    stats_.gpu_upload_ms += since(start);
+    ggml_backend_tensor_set(node, slot_ids_.data(), 0, slot_ids_.size() * sizeof(int32_t));
+    return !aborted_.load();
+}
+
+std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> ExpertStore::create_gpu_slots(ggml_backend_buffer_type *type,
+                                                                                         uint64_t bytes) {
+    uint64_t per_slot = 0; // one slot in every layer
+    size_t tensors = 0;
+    int experts = std::numeric_limits<int>::max();
+    for (const auto &layer : layers_) {
+        if (layer && !layer->banks.empty()) {
+            for (const auto &bank : layer->banks) {
+                per_slot += bank.stride;
+            }
+            tensors += layer->banks.size();
+            experts = std::min(experts, layer->experts);
+        }
+    }
+    if (!per_slot || experts_used_ < 1) {
+        return {};
+    }
+    // One more slot than experts: the last one holds zeros, for experts other devices compute.
+    const int slots = static_cast<int>(std::min<uint64_t>(bytes / per_slot, static_cast<uint64_t>(experts) + 1));
+    if (slots < experts_used_ + 1) {
+        return {};
+    }
+    gpu_meta_ = ggml_init({ggml_tensor_overhead() * tensors, nullptr, /*no_alloc =*/true});
+    if (!gpu_meta_) {
+        throw std::runtime_error("Cannot create GPU expert slot tensors");
+    }
+    std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> pairs;
+    for (auto &layer : layers_) {
+        if (!layer || layer->banks.empty()) {
+            continue;
+        }
+        for (const auto &bank : layer->banks) {
+            const ggml_tensor *source = bank.tensor;
+            if (!ggml_is_contiguous(source) || source->nb[2] != bank.stride) {
+                throw std::runtime_error("GPU expert slots need contiguous routed banks");
+            }
+            ggml_tensor *slot_bank = ggml_new_tensor_3d(gpu_meta_, source->type, source->ne[0], source->ne[1], slots);
+            ggml_format_name(slot_bank, "%s.slots", ggml_get_name(source));
+            layer->gpu_banks.push_back(slot_bank);
+            pairs.emplace_back(source, slot_bank);
+        }
+        layer->gpu_slot_of.assign(static_cast<size_t>(layer->experts), -1);
+        layer->gpu_expert_in.assign(static_cast<size_t>(slots), -1);
+        layer->gpu_used.assign(static_cast<size_t>(slots), 0);
+        layer->gpu_used[static_cast<size_t>(slots - 1)] = std::numeric_limits<uint64_t>::max(); // never a victim
+    }
+    gpu_buffer_ = ggml_backend_alloc_ctx_tensors_from_buft(gpu_meta_, type);
+    if (!gpu_buffer_) {
+        throw std::runtime_error("Cannot allocate GPU expert slots");
+    }
+    for (auto &layer : layers_) {
+        for (size_t bank = 0; layer && bank < layer->gpu_banks.size(); ++bank) {
+            ggml_backend_tensor_memset(layer->gpu_banks[bank], 0, static_cast<size_t>(slots - 1) * layer->banks[bank].stride,
+                                       layer->banks[bank].stride);
+        }
+    }
+    gpu_slots_ = slots;
+    gpu_zero_slot_ = slots - 1;
+    return pairs;
 }
 
 bool ExpertStore::compute_hook(ggml_tensor *node, int ith, void *opaque) {
@@ -1616,6 +1774,10 @@ bool ExpertStore::on_topk(int layer, const ggml_tensor *tensor) {
         ids_host_.resize(ggml_nbytes(tensor));
         ggml_backend_tensor_get(tensor, ids_host_.data(), 0, ids_host_.size());
         ids = reinterpret_cast<const char *>(ids_host_.data());
+    }
+    if (remote_ && tensor->ne[1] == 1 && tensor->nb[0] == sizeof(int32_t) &&
+        !dispatch_remote(layer, tensor, reinterpret_cast<const int32_t *>(ids))) {
+        return false;
     }
     if (decode_phase_ && !oracle_routes_.empty()) {
         if (!ensure(layer, tensor, ids)) {
@@ -1704,7 +1866,9 @@ bool ExpertStore::ensure(int layer_index, const ggml_tensor *ids, const char *id
             }
             if (layer.seen[expert] != epoch_) {
                 layer.seen[expert] = epoch_;
-                demand_.push_back(expert);
+                if (rows != 1 || layer.zeroed.empty() || !layer.zeroed[expert]) {
+                    demand_.push_back(expert);
+                }
             }
         }
     }
@@ -1948,13 +2112,21 @@ void ExpertStore::predictor() {
         }
         // The next layer's reads are queued before the layer after is scored: they are needed first.
         predict(layer, predict_input_.data(), rows, width * sizeof(float));
+        // Expert parallelism: the other devices read their predicted experts too.
+        const bool hint = remote_ && decode_phase_ && rows == 1;
         if (prefetch_layer_ >= 0 && !cancelled_.load()) {
             if (auto *next = layer_at(prefetch_layer_)) {
                 issue_prefetch(*next);
+                if (hint) {
+                    remote_->hint(prefetch_layer_, next->prediction.data(), next->prediction.size());
+                }
             }
             predict_after(layer, predict_input_.data(), rows, width * sizeof(float));
             if (auto *after = layer_at(early_layer_); after && !cancelled_.load()) {
                 issue_reads_ahead(*after, after->early_prediction, after->early_rank, options_.lookahead2_count, true);
+                if (hint) {
+                    remote_->hint(early_layer_, after->early_prediction.data(), after->early_prediction.size());
+                }
             }
         }
         prefetch_layer_ = -1;
@@ -2226,6 +2398,9 @@ void ExpertStore::issue_reads_ahead(Layer &layer, const std::vector<int> &predic
             continue;
         }
         const int expert = prediction[i];
+        if (decode_phase_ && !layer.remote.empty() && layer.remote[expert]) {
+            continue; // another device reads and computes it
+        }
         reap(layer, expert);
         auto &entry = layer.entries[expert];
         if (!early) {
@@ -2810,6 +2985,104 @@ Json ExpertStore::residency() {
             {"resident_fraction", known && sampled ? Json(double(resident) / sampled) : Json(nullptr)}};
 }
 
+void ExpertStore::set_remote(RemoteExperts *remote) {
+    remote_ = remote;
+    size_t widest = 0;
+    for (size_t index = 0; index < layers_.size(); ++index) {
+        auto *layer = layers_[index].get();
+        if (!layer || layer->banks.empty()) {
+            continue;
+        }
+        layer->remote.assign(remote ? static_cast<size_t>(layer->experts) : 0, 0);
+        layer->zeroed.assign(remote ? static_cast<size_t>(layer->experts) : 0, 0);
+        layer->zeroed_list.clear();
+        for (int expert = 0; remote && expert < layer->experts; ++expert) {
+            layer->remote[expert] = remote->remote(static_cast<int>(index), expert);
+        }
+        for (const auto &bank : layer->banks) {
+            widest = std::max(widest, bank.stride);
+        }
+    }
+    // Zero bytes are zeros in every GGML weight type (all block scales 0).
+    zero_bank_.reset(remote ? new uint8_t[widest + page]() : nullptr);
+}
+
+bool ExpertStore::dispatch_remote(int layer_index, const ggml_tensor *selection, const int32_t *experts) {
+    auto *layer = layer_at(layer_index);
+    if (!layer || layer->remote.empty()) {
+        return true;
+    }
+    for (const int expert : layer->zeroed_list) {
+        layer->zeroed[expert] = 0;
+    }
+    layer->zeroed_list.clear();
+    const int count = static_cast<int>(selection->ne[0]);
+    for (int i = 0; i < count; ++i) {
+        if (experts[i] < 0 || experts[i] >= layer->experts) {
+            fail("Router selected an out-of-range expert");
+            return false;
+        }
+        if (layer->remote[experts[i]]) {
+            layer->zeroed[experts[i]] = 1;
+            layer->zeroed_list.push_back(experts[i]);
+        }
+    }
+    if (layer->zeroed_list.empty()) {
+        return true;
+    }
+    // The router's inputs, from the graph: the selection (or its "ffn_moe_slots" copy) views the argsort of the
+    // softmax of the router's product, whose second source is the experts' input.
+    const ggml_tensor *order = selection->op == GGML_OP_CONT ? selection->src[0] : selection;
+    order = order ? order->view_src : nullptr;
+    const ggml_tensor *probs = order && order->op == GGML_OP_ARGSORT ? order->src[0] : nullptr;
+    const ggml_tensor *logits = probs && probs->op == GGML_OP_SOFT_MAX ? probs->src[0] : nullptr;
+    const ggml_tensor *input = logits && logits->op == GGML_OP_MUL_MAT ? logits->src[1] : nullptr;
+    if (!input || input->type != GGML_TYPE_F32 || logits->type != GGML_TYPE_F32 || ggml_nrows(input) != 1 ||
+        ggml_nrows(logits) != 1 || !ggml_is_contiguous(input) || !ggml_is_contiguous(logits)) {
+        fail("Expert parallelism needs a softmax router over one F32 row");
+        return false;
+    }
+    remote_input_.resize(static_cast<size_t>(input->ne[0]));
+    remote_logits_.resize(static_cast<size_t>(logits->ne[0]));
+    ggml_backend_tensor_get(input, remote_input_.data(), 0, ggml_nbytes(input));
+    ggml_backend_tensor_get(logits, remote_logits_.data(), 0, ggml_nbytes(logits));
+    remote_->dispatch(layer_index, experts, count, remote_input_.data(), remote_input_.size(), remote_logits_.data(),
+                      remote_logits_.size());
+    ++stats_.remote_rows;
+    stats_.remote_experts += layer->zeroed_list.size();
+    return true;
+}
+
+void ExpertStore::prefetch_hint(int layer_index, const int32_t *experts, int count) {
+    auto *layer = layer_at(layer_index);
+    if (!layer || layer->banks.empty() || count <= 0) {
+        return;
+    }
+    hint_.clear();
+    for (int i = 0; i < count; ++i) {
+        if (experts[i] >= 0 && experts[i] < layer->experts) {
+            hint_.push_back(experts[i]);
+        }
+    }
+    hint_ranks_.assign(hint_.size(), 0);
+    issue_reads_ahead(*layer, hint_, hint_ranks_, 0, false);
+}
+
+bool ExpertStore::resident(const ggml_tensor *bank, int expert) const {
+    const BankRef *ref = bank_of(bank);
+    return ref && expert >= 0 && expert < ref->layer->experts && layer_ready(*ref, expert);
+}
+
+bool ExpertStore::load_selection(int layer_index, const int32_t *experts, int count) {
+    ggml_tensor ids{};
+    ids.type = GGML_TYPE_I32;
+    ids.ne[0] = count;
+    ids.ne[1] = ids.ne[2] = ids.ne[3] = 1;
+    ids.nb[0] = sizeof(int32_t);
+    ids.nb[1] = ids.nb[2] = ids.nb[3] = sizeof(int32_t) * static_cast<size_t>(count);
+    return ensure(layer_index, &ids, reinterpret_cast<const char *>(experts));
+}
+
 Json ExpertStore::statistics() const {
     return {{"diagnostic_oracle", oracle_routes_.empty() ? Json(nullptr) : Json{{"matched_calls", oracle_cursor_},
                 {"recorded_calls", oracle_routes_.size()}, {"all_routes_matched", oracle_cursor_ == oracle_routes_.size()}}},
@@ -2878,6 +3151,11 @@ Json ExpertStore::statistics() const {
             {"peak_resident_bytes", stats_.peak_resident_bytes},
             {"cache_routing", routing_max_rank_ == 0 ? Json(nullptr)
                 : Json{{"keep", routing_keep_}, {"max_rank", routing_max_rank_}, {"decode_layers", stats_.routing_layers},
-                       {"substituted_experts", stats_.routing_substituted}}}};
+                       {"substituted_experts", stats_.routing_substituted}}},
+            {"remote", remote_ == nullptr ? Json(nullptr)
+                : Json{{"rows", stats_.remote_rows}, {"experts", stats_.remote_experts}}},
+            {"gpu_slots", gpu_slots_ == 0 ? Json(nullptr)
+                : Json{{"slots_per_layer", gpu_slots_}, {"hits", stats_.gpu_slot_hits}, {"misses", stats_.gpu_slot_misses},
+                       {"upload_bytes", stats_.gpu_upload_bytes}, {"upload_ms", stats_.gpu_upload_ms}}}};
 }
 } // namespace eqt

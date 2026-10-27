@@ -51,6 +51,25 @@ class Pipeline {
     virtual Json finish() { return nullptr; }
 };
 
+// Experts other devices compute for single-row selections (expert parallelism, cluster.h ExpertPeers). The
+// coordinator's store skips them and computes them as zeros; as soon as a row's routing is known it hands their
+// input to dispatch, and the graph adds collect's sum after the local experts'.
+class RemoteExperts {
+  public:
+    virtual ~RemoteExperts() = default;
+    virtual bool remote(int layer, int expert) const = 0;
+    // `selected`: the row's whole selection (it normalizes the routing weights); `input` the experts' input (width
+    // floats), `logits` the router's (n_expert floats).
+    virtual void dispatch(int layer, const int32_t *selected, int count, const float *input, size_t width,
+                          const float *logits, size_t n_expert) = 0;
+    // Adds the remote experts' weighted sum for `layer` to `out`; false when a device failed (error() says why).
+    virtual bool collect(int layer, float *out, size_t width) = 0;
+    virtual std::string error() const = 0;
+    // The lookahead's prediction for a later layer's single row (the store's predictor thread): the devices start
+    // reading their experts of it before the row is dispatched.
+    virtual void hint(int layer, const int *experts, size_t count) = 0;
+};
+
 class Engine {
   public:
     Engine();
@@ -66,6 +85,9 @@ class Engine {
     // Coordinator: the remote stages after this load's layer window (option layer_window ending before the last
     // layer). Set after load, cleared by unload; generate() then runs every batch through them.
     void set_pipeline(std::shared_ptr<Pipeline> pipeline);
+    // Coordinator with expert parallelism (load option expert_parallel): other devices compute the experts `remote`
+    // assigns them. Set after load while no request runs; cleared by unload.
+    void set_remote_experts(std::shared_ptr<RemoteExperts> remote);
 
     // Cluster node: one stage of another device's request, in this load's layer window. stage_begin returns false
     // when this node's state does not hold exactly `reused` positions (Pipeline::begin).
@@ -99,6 +121,8 @@ class Engine {
     std::shared_ptr<Pipeline> pipeline_;
 };
 
+// Loads the CPU backend (a module chosen by CPU features on Android) and llama's logging, once per process.
+void init_backends();
 Json process_memory();
 // The first GPU device (name and memory) of a build with a GPU backend for gpu_weights; null without one.
 Json gpu_device();

@@ -173,14 +173,6 @@ int main(int argc, char **argv) {
 #else
         config.device = {{"platform", "linux"}, {"kind", "computer"}};
 #endif
-        if (reverse) {
-            if (const int phones = adb_reverse(port + 1, port); phones > 0) {
-                config.extra_endpoints.push_back({"127.0.0.1", port + 1, "usb"});
-                std::cout << "USB link through adb reverse for " << phones << " phone(s)\n";
-            } else {
-                std::cerr << "adb reverse failed: no phone connected over USB with debugging allowed\n";
-            }
-        }
         std::atomic<bool> show_offer{true};
         config.on_event = [&](const eqt::Json &event) {
             std::cout << "[" << event.value("event", std::string()) << "] " << event.dump() << std::endl;
@@ -190,6 +182,17 @@ int main(int argc, char **argv) {
         };
         eqt::cluster::NodeServer server(std::move(config));
         server.start();
+        // The tunnel goes to the port the node got (another program may hold the configured one); on the phones it
+        // listens one above, never on the port a phone's own node uses.
+        port = server.port();
+        if (reverse) {
+            if (const int phones = adb_reverse(port + 1, port); phones > 0) {
+                server.set_extra_endpoints({{"127.0.0.1", port + 1, "usb"}});
+                std::cout << "USB link through adb reverse for " << phones << " phone(s)\n";
+            } else {
+                std::cerr << "adb reverse failed: no phone connected over USB with debugging allowed\n";
+            }
+        }
         std::signal(SIGINT, [](int) { stop_requested = true; });
         size_t paired = server.paired().size();
         // adb drops reverse tunnels when a phone's USB connection or adbd restarts: renewed every 20 s.

@@ -38,6 +38,8 @@ int main(int argc, char **argv) {
         eqt::Engine engine;
         engine.prepare();
         auto load = request.value("load", eqt::Json::object());
+        std::shared_ptr<eqt::cluster::ExpertPeers> expert_peers;
+        eqt::Json expert_links = nullptr;
         if (request.contains("cluster")) {
             // The model split across paired devices: this device runs layers [0, first stage's begin); each stage
             // names a node by its pairing URI the first time and by its id afterwards (kept in the state directory).
@@ -50,19 +52,45 @@ int main(int argc, char **argv) {
             if (std::ifstream file(state / "nodes.json"); file) {
                 known = eqt::Json::parse(file);
             }
-            std::vector<cluster::RemotePipeline::Stage> stages;
-            for (const auto &stage : plan.at("stages")) {
+            const auto resolve = [&](const eqt::Json &entry) {
                 cluster::Peer peer;
-                if (stage.contains("pair_uri")) {
-                    peer = cluster::pair(identity, self_name, cluster::PairingOffer::parse(stage.at("pair_uri").get<std::string>()));
+                if (entry.contains("pair_uri")) {
+                    peer = cluster::pair(identity, self_name, cluster::PairingOffer::parse(entry.at("pair_uri").get<std::string>()));
                     cluster::Identity view;
                     view.public_key = peer.key;
                     known[view.id()] = peer.to_json();
                     std::ofstream(state / "nodes.json", std::ios::trunc) << known.dump(2);
                     std::cerr << "Paired " << peer.name << " (" << view.id() << ")" << std::endl;
                 } else {
-                    peer = cluster::Peer::from_json(known.at(stage.at("node_id").get<std::string>()));
+                    peer = cluster::Peer::from_json(known.at(entry.at("node_id").get<std::string>()));
                 }
+                return peer;
+            };
+            const std::string sha = plan.value("model_sha256", load.value("model_sha256", std::string()));
+            if (sha.size() != 64) {
+                throw std::invalid_argument("cluster.model_sha256 names the model the nodes load");
+            }
+            const auto progress = [](const eqt::Json &event) { std::cerr << event.dump() << std::endl; };
+            if (plan.contains("experts")) {
+                // Expert parallelism: this device runs every layer; each helper computes its share of every
+                // decoded row's experts ("share").
+                std::vector<cluster::ExpertPeers::Helper> helpers;
+                for (const auto &entry : plan.at("experts")) {
+                    helpers.push_back({resolve(entry), entry.at("share").get<double>(), plan.value("node_options", eqt::Json::object())});
+                }
+                load["expert_parallel"] = true;
+                const auto info = engine.load(argv[1], load);
+                expert_peers = std::make_shared<cluster::ExpertPeers>(identity, self_name, sha, std::move(helpers),
+                                                                      info.at("expert_parallel").value("weights_scale", 0.0), progress);
+                expert_peers->wait();
+                expert_links = expert_peers->measure_links(
+                    plan.value("link_samples", 200), info.at("embedding_size").get<size_t>() * sizeof(float));
+                std::cerr << expert_links.dump() << std::endl;
+                engine.set_remote_experts(expert_peers);
+            }
+            std::vector<cluster::RemotePipeline::Stage> stages;
+            for (const auto &stage : plan.value("stages", eqt::Json::array())) {
+                const cluster::Peer peer = resolve(stage);
                 auto options = plan.value("node_options", eqt::Json::object());
                 for (const char *key : {"context", "batch"}) {
                     if (load.contains(key) && !options.contains(key)) {
@@ -77,16 +105,18 @@ int main(int argc, char **argv) {
                     throw std::invalid_argument("Cluster stages must cover consecutive layers");
                 }
             }
-            load["layer_window"] = {{"begin", 0}, {"end", stages.front().begin}};
-            const std::string sha = plan.value("model_sha256", load.value("model_sha256", std::string()));
-            if (sha.size() != 64) {
-                throw std::invalid_argument("cluster.model_sha256 names the model the nodes load");
+            if (!stages.empty()) {
+                if (expert_peers) {
+                    throw std::invalid_argument("A cluster request uses stages or experts, not both");
+                }
+                load["layer_window"] = {{"begin", 0}, {"end", stages.front().begin}};
+                auto pipeline = std::make_shared<cluster::RemotePipeline>(identity, self_name, sha, std::move(stages), progress);
+                engine.load(argv[1], load);
+                pipeline->wait();
+                engine.set_pipeline(pipeline);
+            } else if (!expert_peers) {
+                throw std::invalid_argument("A cluster request names stages or experts");
             }
-            auto pipeline = std::make_shared<cluster::RemotePipeline>(identity, self_name, sha, std::move(stages),
-                                                                      [](const eqt::Json &event) { std::cerr << event.dump() << std::endl; });
-            engine.load(argv[1], load);
-            pipeline->wait();
-            engine.set_pipeline(pipeline);
         } else {
             engine.load(argv[1], load);
         }
@@ -118,6 +148,9 @@ int main(int argc, char **argv) {
                 : result["results"].front().at("configuration");
         } else {
             result = engine.generate(request, emit);
+        }
+        if (expert_peers) {
+            result["expert_parallel"] = {{"links", expert_links}, {"peers", expert_peers->statistics()}};
         }
         std::ofstream output(argv[3]);
         if (!output) {

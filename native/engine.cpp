@@ -833,6 +833,30 @@ std::string render_chat(const std::string &source, const Json &messages, bool th
 }
 
 // A graph stops when the user cancels or when a compute thread found a failed expert read.
+// expert_parallel: the graph's "ffn_moe_remote" nodes add the remote experts' sum to the local one.
+struct RemoteHook {
+    std::shared_ptr<RemoteExperts> remote;
+    ExpertStore *store = nullptr;
+};
+
+void add_remote_experts(ggml_tensor *dst, int ith, int, void *user) {
+    if (ith != 0) {
+        return;
+    }
+    auto &hook = *static_cast<RemoteHook *>(user);
+    const ggml_tensor *local = dst->src[0];
+    if (!ggml_is_contiguous(local) || ggml_nbytes(local) != ggml_nbytes(dst)) {
+        hook.store->abort("Expert parallelism needs a contiguous expert sum");
+        return;
+    }
+    std::memcpy(dst->data, local->data, ggml_nbytes(dst));
+    int layer = -1;
+    if (hook.remote && std::sscanf(dst->name, "ffn_moe_remote-%d", &layer) == 1 &&
+        !hook.remote->collect(layer, static_cast<float *>(dst->data), static_cast<size_t>(dst->ne[0]))) {
+        hook.store->abort("Expert parallelism: " + hook.remote->error());
+    }
+}
+
 struct AbortSource {
     const std::atomic_bool *cancelled = nullptr;
     const ExpertStore *store = nullptr;
@@ -846,6 +870,8 @@ struct Engine::State {
     std::unique_ptr<KvFile> kv_file;
     std::unique_ptr<ResidentWeights> resident_weights;
     std::unique_ptr<ExpertStore> store;
+    // The graph's remote-expert nodes point at it; outlives the context.
+    RemoteHook remote_hook;
     // Points at the store (and a running op profile); removed before it.
     NodeHooks hooks;
     // Uses the store's experts; removed before it.
@@ -947,7 +973,7 @@ struct Engine::State {
     }
 };
 
-Engine::Engine() {
+void init_backends() {
     static std::once_flag init;
     std::call_once(init, [] {
         llama_log_set(log_line, nullptr);
@@ -957,6 +983,10 @@ Engine::Engine() {
 #endif
         llama_backend_init();
     });
+}
+
+Engine::Engine() {
+    init_backends();
 }
 Engine::~Engine() = default;
 void Engine::prepare() {
@@ -979,6 +1009,14 @@ void Engine::unload() {
     }
     state_.reset();
 }
+void Engine::set_remote_experts(std::shared_ptr<RemoteExperts> remote) {
+    if (!state_ || !state_->remote_hook.store) {
+        throw std::invalid_argument("Expert parallelism needs a load with expert_parallel");
+    }
+    state_->store->set_remote(remote.get());
+    state_->remote_hook.remote = std::move(remote);
+}
+
 void Engine::set_pipeline(std::shared_ptr<Pipeline> pipeline) {
     if (pipeline && (!state_ || state_->window_head)) {
         throw std::invalid_argument("Only a load whose layer window ends before the last layer hands batches on");
@@ -1008,6 +1046,11 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
     }
     const Json row_kernels = set_row_kernels(options.value("row_kernels", Json::array()));
     const bool streaming = options.value("expert_streaming", false);
+    // expert_parallel: other devices may compute part of each decoded row's experts (set_remote_experts).
+    const bool expert_parallel = options.value("expert_parallel", false);
+    if (expert_parallel && !streaming) {
+        throw std::invalid_argument("expert_parallel needs expert_streaming");
+    }
     const std::string resident_storage = options.value("resident_weights", std::string("default"));
     if (resident_storage != "default" && resident_storage != "anonymous" && resident_storage != "ahwb") {
         throw std::invalid_argument("resident_weights must be default, anonymous or ahwb");
@@ -1051,8 +1094,8 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
     uint64_t mapped_bytes = 0; // file-backed tensors, never resident as a whole
     std::vector<std::string> mapped_names;
     const bool gpu = options.value("gpu", false);
-    // gpu_weights (a computer's cluster node): the shared weights, KV cache and activations live on the first GPU
-    // device; routed experts stay in the CPU expert store, which reads the routing nodes back from the GPU.
+    // gpu_weights (a computer's cluster node): the shared weights and activations live on the first GPU device;
+    // routed experts stay in the CPU expert store, which reads the routing nodes back from the GPU.
     const bool gpu_weights = options.value("gpu_weights", false);
     ggml_backend_dev_t weights_device = nullptr;
     if (gpu_weights) {
@@ -1070,7 +1113,7 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
             throw std::runtime_error("gpu_weights: no GPU device (a build without the CUDA backend, or no GPU)");
         }
     }
-    uint64_t device_bytes = 0; // gpu_weights: shared weights and KV cache in GPU memory
+    uint64_t device_bytes = 0; // gpu_weights: shared weights in GPU memory
     // layer_window (cluster): this load holds decoder layers [begin, end) only; other devices run the rest.
     const bool windowed = options.contains("layer_window") && !options.at("layer_window").is_null();
     const int window_begin = windowed ? integer(options.at("layer_window"), "begin", 0, 0, 4096) : 0;
@@ -1273,14 +1316,14 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
         constexpr uint64_t page_allowance = 128ull << 20;
         kv_bytes = kv_bytes - attention_bytes + std::min(attention_bytes, page_allowance);
     }
-    (weights_device ? device_bytes : resident_bytes) += kv_bytes;
+    resident_bytes += kv_bytes;
     if (weights_device) {
         size_t device_free = 0, device_total = 0;
         ggml_backend_dev_memory(weights_device, &device_free, &device_total);
-        // CUDA's context and the graph's compute buffers come on top of the weights and the KV cache.
+        // CUDA's context and the graph's compute buffers come on top of the weights.
         constexpr uint64_t device_reserve = 768ull << 20;
         if (device_bytes + device_reserve > device_free) {
-            throw std::runtime_error("Shared weights and KV cache need " + std::to_string((device_bytes + device_reserve) >> 20) +
+            throw std::runtime_error("Shared weights need " + std::to_string((device_bytes + device_reserve) >> 20) +
                                      " MiB of GPU memory with the compute reserve; " + ggml_backend_dev_description(weights_device) +
                                      " has " + std::to_string(device_free >> 20) + " MiB free");
         }
@@ -1400,6 +1443,22 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
             metadata(state->model.get(), (arch + ".attention.layer_norm_rms_epsilon").c_str());
         state->store->finalize(used.empty() ? 0 : std::stoi(used),
                                epsilon.empty() ? 1e-6f : std::stof(epsilon));
+        // gpu_weights: GPU memory left after the shared weights holds slots for routed experts, which single-token
+        // batches compute on the GPU. The context's compute buffers (490 MiB at batch 512 on qwen4exp, measured)
+        // and a margin stay free.
+        if (weights_device && options.value("gpu_expert_slots", true)) {
+            size_t device_free = 0, device_total = 0;
+            ggml_backend_dev_memory(weights_device, &device_free, &device_total);
+            const uint64_t keep = static_cast<uint64_t>(integer(options, "gpu_keep_mib", 1024, 256, 16384)) << 20;
+            if (device_free > keep) {
+                for (const auto &[bank, slots] :
+                     state->store->create_gpu_slots(ggml_backend_dev_buffer_type(weights_device), device_free - keep)) {
+                    if (!llama_model_set_expert_slots(state->model.get(), bank, slots)) {
+                        throw std::runtime_error("The model rejected a GPU expert slot bank");
+                    }
+                }
+            }
+        }
     }
     auto params = llama_context_default_params();
     params.n_ctx = context_size;
@@ -1409,8 +1468,10 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
     params.n_threads = threads;
     params.n_threads_batch = threads;
     // Without op_offload the routed products stay where their weights are, in the expert store: GGML would otherwise
-    // copy whole banks to the GPU for prompt batches.
-    params.offload_kqv = weights_device != nullptr;
+    // copy whole banks to the GPU for prompt batches. The KV cache and recurrent states stay in memory with
+    // gpu_weights too: decoding then keeps the CPU's in-place state copy, measured faster on the RTX 3060 laptop
+    // (2.8 against 2.4-2.5 tok/s with the states on the GPU).
+    params.offload_kqv = false;
     params.op_offload = false;
     params.no_perf = false;
     if (gpu) {
@@ -1436,6 +1497,13 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
     } else {
         // The same snapshots without a draft head, for verify_replay.
         params.n_rs_seq = static_cast<uint32_t>(integer(options, "rollback_slots", 0, 0, 8));
+    }
+    if (expert_parallel) {
+        if (arch != "qwen4exp") {
+            throw std::runtime_error("expert_parallel is implemented for qwen4exp models");
+        }
+        state->remote_hook.store = state->store.get();
+        llama_model_set_moe_remote(state->model.get(), &add_remote_experts, &state->remote_hook);
     }
     if (state->store) {
         params.cb_eval = &ExpertStore::observe;
@@ -1575,8 +1643,14 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
                    {"expert_streaming", state->store ? state->store->configuration() : Json(nullptr)},
                    {"resident_weights", state->resident_weights ? state->resident_weights->statistics(false) : Json(nullptr)},
                    {"threadpool", pool_info},
+                   {"expert_parallel", expert_parallel ? Json{{"weights_scale", [&] {
+                                                                 const auto scale = metadata(state->model.get(), "qwen4exp.expert_weights_scale");
+                                                                 return scale.empty() ? 0.0 : std::stod(scale);
+                                                             }()}}
+                                                       : Json(nullptr)},
                    {"gpu_weights", weights_device ? Json{{"device", ggml_backend_dev_description(weights_device)},
                                                          {"device_bytes", device_bytes},
+                                                         {"expert_slots_per_layer", state->store->gpu_slots()},
                                                          {"lookahead_host_copy_bytes", state->store->host_copy_bytes()}}
                                                   : Json(nullptr)},
                    {"cpu_variant", cpu_variant},

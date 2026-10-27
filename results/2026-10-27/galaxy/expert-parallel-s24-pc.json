@@ -1,0 +1,92 @@
+{
+ "date": "2026-10-27",
+ "measurement_kind": "short local runs (32-64 tokens, greedy, configs/cluster-flash-next-request.json); not sustained; Galaxy S24+ (Exynos 2400) and a PC (i7-11370H, RTX 3060 Laptop 6 GB, 16 GB RAM with about 3 GB free, Windows 11) over USB (adb reverse)",
+ "model_sha256": "f26a5e679710fb4cd048f481ff082d9af9c79fbd640d1867ef58c425518659d7",
+ "phone_coordinator": {
+  "phone_alone_reference": {
+   "decode_tokens_per_second": 2.8760256224069356,
+   "generated_tokens": 64
+  },
+  "ep_phone_trunk_pc_cpu_50_no_skip": {
+   "decode_tokens_per_second": 1.7756219621300224,
+   "generated_tokens": 52,
+   "pc_share": 0.5,
+   "link_10kib_round_trip_ms": {
+    "median": 1.63625,
+    "p90": 1.965508
+   },
+   "coordinator_wait_ms_per_row": 2.5057795457097076,
+   "pc_server_ms_per_row": 3.0508979550922155,
+   "pc_gpu": null
+  },
+  "ep_phone_trunk_pc_cpu_50": {
+   "decode_tokens_per_second": 2.1329610291203633,
+   "generated_tokens": 52,
+   "pc_share": 0.5,
+   "link_10kib_round_trip_ms": {
+    "median": 1.360313,
+    "p90": 2.549101
+   },
+   "coordinator_wait_ms_per_row": 2.129352238572573,
+   "pc_server_ms_per_row": 1.907887449879709,
+   "pc_gpu": null
+  },
+  "ep_phone_trunk_pc_gpu_85": {
+   "decode_tokens_per_second": 0.8647605299575392,
+   "generated_tokens": 41,
+   "pc_share": 0.85,
+   "link_10kib_round_trip_ms": {
+    "median": 2.06875,
+    "p90": 14.197461
+   },
+   "coordinator_wait_ms_per_row": 15.510531418486549,
+   "pc_server_ms_per_row": 13.491544388014226,
+   "pc_gpu": {
+    "hits": 11462,
+    "misses": 5283,
+    "upload_ms": 13903.846500000007
+   }
+  },
+  "ep_phone_trunk_pc_gpu_50": {
+   "decode_tokens_per_second": 2.25088438396628,
+   "generated_tokens": 64,
+   "pc_share": 0.5,
+   "link_10kib_round_trip_ms": {
+    "median": 2.048594,
+    "p90": 3.187617
+   },
+   "coordinator_wait_ms_per_row": 3.4631575754966875,
+   "pc_server_ms_per_row": 2.845860596026487,
+   "pc_gpu": {
+    "hits": 13047,
+    "misses": 1727,
+    "prefetched": 3660,
+    "upload_ms": 1877.288299999977
+   }
+  }
+ },
+ "pc_alone": {
+  "pc_alone_gpu_buffered_reads": {
+   "decode_tokens_per_second": 1.9513391863996146,
+   "generated_tokens": 32
+  },
+  "pc_alone_gpu_direct_reads": {
+   "decode_tokens_per_second": 2.8240636664679144,
+   "generated_tokens": 32
+  }
+ },
+ "pc_trunk_with_phone_expert_server_50": {
+  "decode_tokens_per_second": 1.64,
+  "note": "phone expert server 5.6 ms per row (per-expert graph, cold threads); PC disk busy fell from 88% to 28%"
+ },
+ "layer_pipeline_s24_pc_gpu": {
+  "decode_tokens_per_second": [
+   2.14,
+   2.22,
+   2.17
+  ],
+  "note": "2026-10-26, CPU node, GPU node, GPU node with direct reads"
+ },
+ "correctness": "Expert parallelism against one process on the qwen4exp fixture with forced tokens: max logit difference 0.006 (scale 1.2), 15/25 rows bitwise (summation order); GPU expert server 0.041 (CUDA kernels). Flash-Next answers matched the phone-alone text in every run",
+ "conclusion": "Expert parallelism is exact up to rounding but does not beat the phone alone over adb (about 2.0 ms per 10 KiB round trip, 48 per token). Upper bound with a perfect helper: about +5% over adb, +15-35% with a 0.5 ms link; Samsung's NCM tethering is unavailable and Windows did not bring up its RNDIS adapter"
+}

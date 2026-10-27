@@ -826,7 +826,7 @@ const char *const allowed_options[] = {
     "context", "batch", "io_threads", "direct_io", "prefetch", "coalesce_kib", "coalesce_gap",
     "prefill_prefetch_min_coverage", "speculative_pool", "lookahead_layers", "lookahead2_count", "read_priority",
     "prefetch_inflight", "expert_pack_split", "lookahead_router_q8", "lookahead_gate", "topk_in_graph",
-    "prefetch_extra", "prefetch_count", "demand_io_threads", "bank_spin_us", "row_kernels", "poll",
+    "prefetch_extra", "prefetch_count", "demand_io_threads", "bank_spin_us", "row_kernels", "poll", "gpu_expert_slots",
 };
 } // namespace
 
@@ -945,6 +945,16 @@ PairingOffer NodeServer::offer() {
         offer.endpoints.push_back(endpoint);
     }
     return offer;
+}
+
+int NodeServer::port() const {
+    std::lock_guard lock(mutex_);
+    return listening_port_;
+}
+
+void NodeServer::set_extra_endpoints(std::vector<Endpoint> endpoints) {
+    std::lock_guard lock(mutex_);
+    config_.extra_endpoints = std::move(endpoints);
 }
 
 Json NodeServer::status() const {
@@ -1169,6 +1179,75 @@ void NodeServer::serve(std::unique_ptr<Socket> socket) {
     emit({{"event", "disconnected"}, {"coordinator", link->peer_name()}});
 }
 
+Json NodeServer::load_experts(const Json &request) {
+    const std::string sha = request.at("model_sha256").get<std::string>();
+    const auto model = std::find_if(config_.models.begin(), config_.models.end(), [&](const Model &m) { return m.sha256 == sha; });
+    if (model == config_.models.end()) {
+        throw std::runtime_error(config_.name + " does not have this model");
+    }
+    release_engine();
+    {
+        std::lock_guard lock(engine_mutex_);
+        experts_.reset();
+    }
+    const Json &given = request.value("options", Json::object());
+    Json options = Json::object();
+    for (const char *key : {"io_threads", "demand_io_threads", "direct_io", "coalesce_kib", "coalesce_gap", "expert_pack_split"}) {
+        if (given.contains(key)) {
+            options[key] = given.at(key);
+        }
+    }
+    options["threads"] = config_.threads;
+    options["gpu"] = config_.gpu_weights;
+    if (!model->expert_pack.empty()) {
+        options["expert_pack"] = model->expert_pack;
+    }
+    // Memory holds the expert cache, beside the server's own small buffers.
+    const uint64_t mib = 1ull << 20, available = available_memory(), reserve = 512 * mib;
+    const uint64_t wanted = static_cast<uint64_t>(given.value("max_cache_mib", 3072)) * mib;
+    const uint64_t cache = std::min<uint64_t>(available > reserve ? available - reserve : 0, wanted);
+    if (cache < std::min<uint64_t>(256 * mib, wanted)) {
+        throw std::runtime_error(config_.name + " has " + std::to_string(available / mib) + " MiB free, too little for an expert cache");
+    }
+    options["expert_cache_mib"] = static_cast<int>(cache / mib);
+    auto server = std::make_shared<ExpertServer>(model->path, options);
+    Json info = server->info();
+    info["expert_cache_mib"] = options["expert_cache_mib"];
+    {
+        std::lock_guard lock(engine_mutex_);
+        experts_ = std::move(server);
+    }
+    emit({{"event", "experts_loaded"}, {"expert_cache_mib", info["expert_cache_mib"]}});
+    return info;
+}
+
+void NodeServer::serve_experts(Link &link, const Json &header, const std::vector<uint8_t> &payload, std::vector<float> &out) {
+    std::shared_ptr<ExpertServer> server;
+    {
+        std::lock_guard lock(engine_mutex_);
+        server = experts_;
+    }
+    try {
+        if (!server) {
+            throw std::runtime_error("No expert server is loaded");
+        }
+        const auto start = Clock::now();
+        const auto experts = header.at("experts").get<std::vector<int32_t>>();
+        const auto weights = header.at("weights").get<std::vector<float>>();
+        if (experts.empty() || experts.size() != weights.size() || payload.size() != server->width() * sizeof(float)) {
+            throw std::invalid_argument("Malformed expert request");
+        }
+        out.resize(server->width());
+        server->compute(header.at("layer").get<int>(), experts.data(), weights.data(), static_cast<int>(experts.size()),
+                        reinterpret_cast<const float *>(payload.data()), out.data());
+        link.send({{"type", "experts_out"}, {"layer", header.at("layer")}, {"seq", header.at("seq")}, {"ms", milliseconds(start)}},
+                  {{out.data(), out.size() * sizeof(float)}});
+        server->background();
+    } catch (const std::exception &error) {
+        link.send({{"type", "error"}, {"message", error.what()}, {"seq", header.value("seq", 0)}});
+    }
+}
+
 Json NodeServer::load_window(Link &link, const Json &request) {
     const std::string sha = request.at("model_sha256").get<std::string>();
     const auto model = std::find_if(config_.models.begin(), config_.models.end(), [&](const Model &m) { return m.sha256 == sha; });
@@ -1215,9 +1294,9 @@ Json NodeServer::load_window(Link &link, const Json &request) {
     const double experts = footprint.at("experts").get<double>(), used = footprint.at("experts_used").get<double>();
     const double share = experts > 0 ? 1 - std::pow(1 - used / experts, batch) : 1;
     const uint64_t working = static_cast<uint64_t>(footprint.at("largest_layer_routed_bytes").get<double>() * share);
-    // gpu_weights: the shared weights and the KV cache are in GPU memory (the engine checks that they fit there);
-    // memory keeps the lookahead's copies of the routers and mixers.
-    const uint64_t fixed = (config_.gpu_weights ? footprint.at("lookahead_bytes").get<uint64_t>() : shared + kv) + compute + reserve;
+    // gpu_weights: the shared weights are in GPU memory (the engine checks that they fit there); memory keeps the
+    // lookahead's copies of the routers and mixers.
+    const uint64_t fixed = (config_.gpu_weights ? footprint.at("lookahead_bytes").get<uint64_t>() : shared) + kv + compute + reserve;
     const uint64_t room = available > fixed ? available - fixed : 0;
     const uint64_t cache = std::min<uint64_t>(room, static_cast<uint64_t>(request.value("max_cache_mib", 3072)) * mib);
     if (cache < std::max<uint64_t>(working, 256 * mib)) {
@@ -1228,9 +1307,6 @@ Json NodeServer::load_window(Link &link, const Json &request) {
     }
     options["layer_window"] = {{"begin", begin}, {"end", end}};
     options["threads"] = config_.threads;
-#ifdef _WIN32
-    options.erase("direct_io"); // the expert store reads through the Windows file cache there
-#endif
     options["mmap"] = false;
     options["expert_streaming"] = true;
     options["gpu_weights"] = config_.gpu_weights;
@@ -1298,6 +1374,7 @@ void NodeServer::run_session(Link &link) {
     bool closed = false;
     std::thread reader([&] {
         std::vector<uint8_t> payload;
+        std::vector<float> expert_out;
         try {
             while (true) {
                 Json header = link.receive(payload);
@@ -1309,7 +1386,24 @@ void NodeServer::run_session(Link &link) {
                     continue;
                 }
                 if (type == "ping") {
-                    link.send({{"type", "pong"}, {"t", header.value("t", 0.0)}});
+                    // The payload comes back: round trips of a given size measure the link (ExpertPeers).
+                    link.send({{"type", "pong"}, {"t", header.value("t", 0.0)}}, {{payload.data(), payload.size()}});
+                    continue;
+                }
+                if (type == "experts") {
+                    serve_experts(link, header, payload, expert_out);
+                    continue;
+                }
+                if (type == "hint") {
+                    std::shared_ptr<ExpertServer> server;
+                    {
+                        std::lock_guard lock(engine_mutex_);
+                        server = experts_;
+                    }
+                    if (server) {
+                        const auto experts = header.value("experts", std::vector<int32_t>());
+                        server->hint(header.value("layer", -1), experts.data(), static_cast<int>(experts.size()));
+                    }
                     continue;
                 }
                 std::lock_guard lock(queue_mutex);
@@ -1428,6 +1522,15 @@ void NodeServer::run_session(Link &link) {
                     }
                     link.send(reply);
                 }
+            } else if (type == "experts_load") {
+                link.send({{"type", "experts_loaded"}, {"info", load_experts(header)}});
+            } else if (type == "experts_stats") {
+                std::shared_ptr<ExpertServer> server;
+                {
+                    std::lock_guard lock(engine_mutex_);
+                    server = experts_;
+                }
+                link.send({{"type", "experts_stats"}, {"statistics", server ? server->statistics() : Json(nullptr)}});
             } else if (type == "stats") {
                 const auto current = engine();
                 link.send({{"type", "stats"}, {"statistics", current ? current->stage_statistics() : Json(nullptr)}});
@@ -1813,5 +1916,259 @@ Json RemotePipeline::statistics() const {
                           {"bytes_received", link ? Json(link->bytes_received()) : Json(nullptr)}});
     }
     return stages;
+}
+int expert_owner(int layer, int expert, const std::vector<double> &shares) {
+    // SplitMix64 of (layer, expert) to a uniform fraction, then the share it falls in.
+    uint64_t z = (static_cast<uint64_t>(static_cast<uint32_t>(layer)) << 32 | static_cast<uint32_t>(expert)) + 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    const double u = static_cast<double>(z >> 11) * 0x1.0p-53;
+    double edge = 0;
+    for (size_t i = 0; i < shares.size(); ++i) {
+        edge += shares[i];
+        if (u < edge) {
+            return static_cast<int>(i);
+        }
+    }
+    return 0;
+}
+
+struct ExpertPeers::Remote {
+    Helper helper;
+    Connected connected;
+    std::thread loader;
+    std::exception_ptr failure;
+    Json loaded;
+    std::vector<uint8_t> payload;
+    uint64_t sequence = 0; // of the last request
+    uint64_t requests = 0, experts = 0, hints = 0;
+    double wait_ms = 0, server_ms = 0;
+    std::vector<int32_t> ids;
+    std::vector<float> weights;
+};
+
+ExpertPeers::ExpertPeers(const Identity &self, std::string self_name, std::string model_sha256, std::vector<Helper> helpers,
+                         double weights_scale, std::function<void(const Json &)> progress)
+    : self_(self), self_name_(std::move(self_name)), model_sha256_(std::move(model_sha256)), weights_scale_(weights_scale) {
+    if (helpers.empty()) {
+        throw std::invalid_argument("Expert parallelism needs at least one helper");
+    }
+    double helped = 0;
+    for (const auto &helper : helpers) {
+        if (!(helper.share > 0) || helper.share >= 1) {
+            throw std::invalid_argument("A helper's share of the experts must be in (0, 1)");
+        }
+        helped += helper.share;
+    }
+    if (helped >= 1) {
+        throw std::invalid_argument("The helpers' shares must leave the coordinator some experts");
+    }
+    shares_.push_back(1 - helped);
+    for (auto &helper : helpers) {
+        shares_.push_back(helper.share);
+        auto remote = std::make_unique<Remote>();
+        remote->helper = std::move(helper);
+        remotes_.push_back(std::move(remote));
+    }
+    for (size_t i = 0; i < remotes_.size(); ++i) {
+        Remote &remote = *remotes_[i];
+        remote.loader = std::thread([this, &remote, progress, i] {
+            try {
+                remote.connected = connect_best(self_, self_name_, remote.helper.node, nullptr);
+                if (progress) {
+                    progress({{"helper", i}, {"event", "connected"}, {"node", remote.helper.node.name},
+                              {"endpoint", {{"host", remote.connected.endpoint.host}, {"kind", remote.connected.endpoint.kind}}},
+                              {"rtt_ms", remote.connected.rtt_ms}});
+                }
+                Link &link = *remote.connected.link;
+                link.send({{"type", "experts_load"}, {"model_sha256", model_sha256_}, {"options", remote.helper.options}});
+                remote.loaded = reply(link, remote.payload, "experts_loaded").value("info", Json::object());
+                if (progress) {
+                    progress({{"helper", i}, {"event", "loaded"}, {"node", remote.helper.node.name}, {"info", remote.loaded}});
+                }
+            } catch (...) {
+                remote.failure = std::current_exception();
+            }
+        });
+    }
+}
+
+ExpertPeers::~ExpertPeers() {
+    for (auto &remote : remotes_) {
+        if (remote->connected.link) {
+            remote->connected.link->close();
+        }
+        if (remote->loader.joinable()) {
+            remote->loader.join();
+        }
+    }
+}
+
+void ExpertPeers::wait() {
+    for (auto &remote : remotes_) {
+        if (remote->loader.joinable()) {
+            remote->loader.join();
+        }
+    }
+    for (auto &remote : remotes_) {
+        if (remote->failure) {
+            std::rethrow_exception(remote->failure);
+        }
+    }
+}
+
+bool ExpertPeers::remote(int layer, int expert) const {
+    return expert_owner(layer, expert, shares_) != 0;
+}
+
+void ExpertPeers::dispatch(int layer, const int32_t *selected, int count, const float *input, size_t width,
+                           const float *logits, size_t n_expert) {
+    pending_.clear();
+    if (failed_) {
+        return;
+    }
+    // The graph's routing weights (build_moe_ffn, qwen4exp): softmax over every logit, normalized over the
+    // selection with the sum clamped at F16's smallest normal, then scaled.
+    const double top = *std::max_element(logits, logits + n_expert);
+    double total = 0;
+    for (size_t i = 0; i < n_expert; ++i) {
+        total += std::exp(static_cast<double>(logits[i]) - top);
+    }
+    probabilities_.resize(static_cast<size_t>(count));
+    double chosen = 0;
+    for (int i = 0; i < count; ++i) {
+        probabilities_[i] = std::exp(static_cast<double>(logits[selected[i]]) - top) / total;
+        chosen += probabilities_[i];
+    }
+    chosen = std::max(chosen, 6.103515625e-5);
+    const double scale = weights_scale_ != 0 && weights_scale_ != 1 ? weights_scale_ : 1;
+    try {
+        for (size_t h = 0; h < remotes_.size(); ++h) {
+            Remote &remote = *remotes_[h];
+            remote.ids.clear();
+            remote.weights.clear();
+            for (int i = 0; i < count; ++i) {
+                if (expert_owner(layer, selected[i], shares_) == static_cast<int>(h) + 1) {
+                    remote.ids.push_back(selected[i]);
+                    remote.weights.push_back(static_cast<float>(probabilities_[i] / chosen * scale));
+                }
+            }
+            if (remote.ids.empty()) {
+                continue;
+            }
+            remote.connected.link->send({{"type", "experts"}, {"layer", layer}, {"seq", ++remote.sequence},
+                                         {"experts", remote.ids}, {"weights", remote.weights}},
+                                        {{input, width * sizeof(float)}});
+            ++remote.requests;
+            remote.experts += remote.ids.size();
+            pending_.push_back(h);
+        }
+    } catch (const std::exception &failure) {
+        error_ = failure.what();
+        failed_ = true;
+    }
+}
+
+bool ExpertPeers::collect(int layer, float *out, size_t width) {
+    if (failed_) {
+        return false;
+    }
+    try {
+        for (const size_t h : pending_) {
+            Remote &remote = *remotes_[h];
+            const auto start = Clock::now();
+            Json header;
+            while (true) {
+                header = remote.connected.link->receive(remote.payload);
+                const std::string type = header.value("type", std::string());
+                const uint64_t sequence = header.value("seq", uint64_t{0});
+                if (type == "error" && sequence == remote.sequence) {
+                    throw std::runtime_error(remote.helper.node.name + ": " + header.value("message", std::string("failed")));
+                }
+                // Replies to rows of an interrupted request, and pongs, are skipped.
+                if (type == "experts_out" && sequence == remote.sequence) {
+                    break;
+                }
+            }
+            remote.wait_ms += milliseconds(start);
+            remote.server_ms += header.value("ms", 0.0);
+            if (header.value("layer", -1) != layer || remote.payload.size() != width * sizeof(float)) {
+                throw std::runtime_error(remote.helper.node.name + ": a reply for another row");
+            }
+            const auto *sum = reinterpret_cast<const float *>(remote.payload.data());
+            for (size_t i = 0; i < width; ++i) {
+                out[i] += sum[i];
+            }
+        }
+        pending_.clear();
+        return true;
+    } catch (const std::exception &failure) {
+        error_ = failure.what();
+        failed_ = true;
+        return false;
+    }
+}
+
+void ExpertPeers::hint(int layer, const int *experts, size_t count) {
+    if (failed_) {
+        return;
+    }
+    try {
+        for (size_t h = 0; h < remotes_.size(); ++h) {
+            std::vector<int32_t> owned;
+            for (size_t i = 0; i < count; ++i) {
+                if (expert_owner(layer, experts[i], shares_) == static_cast<int>(h) + 1) {
+                    owned.push_back(experts[i]);
+                }
+            }
+            if (!owned.empty()) {
+                remotes_[h]->connected.link->send({{"type", "hint"}, {"layer", layer}, {"experts", owned}});
+                ++remotes_[h]->hints;
+            }
+        }
+    } catch (const std::exception &) {
+        // A broken link fails the next row's dispatch; a hint only reads ahead.
+    }
+}
+
+Json ExpertPeers::measure_links(int count, size_t bytes) {
+    Json result = Json::array();
+    std::vector<uint8_t> data(bytes, 0);
+    for (auto &remote : remotes_) {
+        std::vector<double> samples;
+        for (int i = 0; i < count; ++i) {
+            const auto start = Clock::now();
+            remote->connected.link->send({{"type", "ping"}, {"t", static_cast<double>(i)}}, {{data.data(), data.size()}});
+            reply(*remote->connected.link, remote->payload, "pong");
+            samples.push_back(milliseconds(start));
+        }
+        std::sort(samples.begin(), samples.end());
+        result.push_back({{"node", remote->helper.node.name}, {"kind", remote->connected.endpoint.kind}, {"bytes", bytes},
+                          {"count", count}, {"median_ms", samples[samples.size() / 2]},
+                          {"p90_ms", samples[std::min(samples.size() - 1, samples.size() * 9 / 10)]}});
+    }
+    return result;
+}
+
+Json ExpertPeers::statistics() {
+    Json result = Json::array();
+    for (size_t h = 0; h < remotes_.size(); ++h) {
+        Remote &remote = *remotes_[h];
+        Json own = nullptr;
+        if (!failed_) {
+            try {
+                remote.connected.link->send({{"type", "experts_stats"}});
+                own = reply(*remote.connected.link, remote.payload, "experts_stats").value("statistics", Json(nullptr));
+            } catch (const std::exception &) {
+            }
+        }
+        result.push_back({{"node", remote.helper.node.name}, {"share", shares_[h + 1]},
+                          {"endpoint", {{"host", remote.connected.endpoint.host}, {"kind", remote.connected.endpoint.kind}}},
+                          {"requests", remote.requests}, {"experts", remote.experts}, {"hints", remote.hints},
+                          {"wait_ms", remote.wait_ms},
+                          {"server_ms", remote.server_ms}, {"loaded", remote.loaded}, {"helper", own}});
+    }
+    return {{"coordinator_share", shares_[0]}, {"helpers", result}, {"error", error_.empty() ? Json(nullptr) : Json(error_)}};
 }
 } // namespace eqt::cluster

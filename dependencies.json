@@ -43,6 +43,11 @@
         "file": "patches/llama.cpp/0008-qwen4exp-layer-windows.patch",
         "sha256": "f2417f829b256067031a6233be06e973de0876a9684fe2ec4e8405a7b713c1b9",
         "purpose": "llama_model_params.layer_begin/layer_end (qwen4exp only): a model loads and runs one window of its decoder layers, so that paired devices split it (Equity's cluster). Only the window's tensors are created (the token embedding at layer 0, the PLE table with its layer, the output head at the last layer) and its contexts keep only those layers' caches and states. A window after layer 0 reads the hyper-connection residual streams as batch embeddings; one before the last layer writes them out (nextn embeddings, unmasked) instead of logits. Applied after 0004 to the same file. Without a window every graph and tensor is unchanged"
+      },
+      {
+        "file": "patches/llama.cpp/0009-qwen4exp-expert-slots-and-remote-experts.patch",
+        "sha256": "a407bc2de445e57a0c951e9ebe2098200b5be7b4a3bc1244a79080318f04f5d0",
+        "purpose": "Two experimental hooks for qwen4exp's single-row MoE layers, both inactive unless the embedder sets them. llama_model_set_expert_slots: a routed bank is replaced by a device bank of a few experts (GPU expert slots); the products read it through an ffn_moe_slots copy of the selection that the evaluation callback rewrites with slot indices, while the routing weights keep expert ids. llama_model_set_moe_remote: a CPU custom node (ffn_moe_remote) after the local experts' sum adds the experts other devices computed (expert parallelism); the router logits are then computed apart and kept as an output so that no in-place softmax overwrites them. ggml_cpu_set_expert_skip: MUL_MAT_ID writes zeros for the experts another device computes instead of computing them. Rows, not batch tokens, select the single-row path (a prompt's last layer keeps only its output rows)"
       }
     ]
   },
