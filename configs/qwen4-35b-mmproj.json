@@ -1,0 +1,13 @@
+{
+  "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+  "license": "Apache-2.0",
+  "purpose": "Qwen4-35B-A3B vision encoder (an unmodified Qwen3-VL ViT) in Unsloth's F16 conversion. Same repository and revision as the language weights; the app downloads it as the model's optional image support.",
+  "files": [
+    {
+      "name": "mmproj-F16.gguf",
+      "size_bytes": 899283200,
+      "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+    }
+  ]
+}

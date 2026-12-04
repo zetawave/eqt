@@ -1,0 +1,29 @@
+{
+  "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+  "license": "Apache-2.0",
+  "purpose": "Qwen4-35B-A3B (qwen4exp: 35B-parameter MoE, 256 experts top-8 plus a shared expert, Gated DeltaNet + sparse attention, hyper-connection residual, 20.5B-parameter n-gram table, one MTP layer) in Unsloth's UD-Q5_K_XL build. The repository ships two shards (the second holds only the n-gram table, Q5_1); the artifact is their gguf-split merge, byte-identical when built from these shards.",
+  "files": [
+    {
+      "name": "Qwen4-35B-A3B-UD-Q5_K_XL.gguf",
+      "size_bytes": 43198980768,
+      "sha256": "2d87a5961681beeab34f16b97b07ba225fc6b3059fbfd98c8c6d6a01e0840e97",
+      "header": {
+        "size_bytes": 11006624,
+        "sha256": "3d5b8ea32218c46f8a9a44f42862c78e43b66c1e97fb9533af67f25974b42be9"
+      },
+      "merged_from": [
+        {
+          "name": "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf",
+          "size_bytes": 27838636640,
+          "sha256": "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"
+        },
+        {
+          "name": "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf",
+          "size_bytes": 15360344256,
+          "sha256": "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+        }
+      ]
+    }
+  ]
+}

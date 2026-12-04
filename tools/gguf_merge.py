@@ -207,11 +207,51 @@ def plan(manifest_path, cache, local=None, verify_data=False):
     return report
 
 
+def write_merged(manifest_path, cache, shard_dir, output):
+    """Writes the merge of local shards in one pass: each shard must match its pinned SHA-256, and the merged file's
+    SHA-256 is computed as it is written. The output appears only when every shard matched."""
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    parts = manifest["files"][0]["merged_from"]
+    shards = [parse_header((Path(cache) / (Path(p["name"]).name + ".header.bin")).read_bytes()) for p in parts]
+    header, contributions = merged_header(shards)
+    output = Path(output)
+    partial = output.with_name(output.name + ".part")
+    merged = hashlib.sha256(header)
+    with partial.open("wb") as out:
+        out.write(header)
+        for part, shard, size in zip(parts, shards, contributions):
+            path = Path(shard_dir) / Path(part["name"]).name
+            if path.stat().st_size != part["size_bytes"] or shard["data_offset"] + size != part["size_bytes"]:
+                raise ValueError(f"{path} does not have the pinned size")
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                head = stream.read(shard["data_offset"])
+                if head != shard["header"]:
+                    raise ValueError(f"{path} header differs from the pinned shard header")
+                digest.update(head)
+                while block := stream.read(16 << 20):
+                    digest.update(block)
+                    merged.update(block)
+                    out.write(block)
+            if digest.hexdigest() != part["sha256"]:
+                raise ValueError(f"{path} does not match its pinned SHA-256")
+    partial.replace(output)
+    return dict(output=str(output), size_bytes=output.stat().st_size, sha256=merged.hexdigest(),
+                header_sha256=hashlib.sha256(header).hexdigest())
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest")
     parser.add_argument("--cache", default=".cache/research/shard-headers")
     parser.add_argument("--local", help="Local merged file to compare against")
     parser.add_argument("--verify-data", action="store_true")
+    parser.add_argument("--shards", help="Directory of the downloaded shards, with --write")
+    parser.add_argument("--write", help="Write the merged file here from --shards (verifies every shard's SHA-256)")
     args = parser.parse_args()
-    print(json.dumps(plan(args.manifest, args.cache, args.local, args.verify_data), indent=2))
+    if bool(args.shards) != bool(args.write):
+        parser.error("--shards and --write go together")
+    report = plan(args.manifest, args.cache, args.local, args.verify_data)
+    if args.write:
+        report["written"] = write_merged(args.manifest, args.cache, args.shards, args.write)
+    print(json.dumps(report, indent=2))

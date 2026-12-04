@@ -36,8 +36,8 @@
       },
       {
         "file": "patches/llama.cpp/0007-recurrent-state-read-in-place.patch",
-        "sha256": "fd92d612331b19113be42547791e81e44fd2609aa5083714226fd9c74223baca",
-        "purpose": "A decoding step of one sequence reads its recurrent states (DeltaNet and convolution) in place from the cache row they are written back to, instead of gathering a copy (3 MiB per DeltaNet layer on Qwen3.8); the row first receives a different source row. Bitwise equal; rollback slots and multi-token batches keep the gather"
+        "sha256": "a221629381cd535671c4abe5c5ccb926186a31787c091b692183ee82ac17c7fb",
+        "purpose": "A decoding step of one sequence reads its recurrent states (DeltaNet and convolution) in place from the cache row they are written back to, instead of gathering a copy (3 MiB per DeltaNet layer on Qwen3.8); the row first receives a different source row. Bitwise equal; rollback slots, multi-token batches and offloaded KV states keep the gather"
       },
       {
         "file": "patches/llama.cpp/0008-qwen4exp-layer-windows.patch",
@@ -48,6 +48,11 @@
         "file": "patches/llama.cpp/0009-qwen4exp-expert-slots-and-remote-experts.patch",
         "sha256": "a407bc2de445e57a0c951e9ebe2098200b5be7b4a3bc1244a79080318f04f5d0",
         "purpose": "Two experimental hooks for qwen4exp's single-row MoE layers, both inactive unless the embedder sets them. llama_model_set_expert_slots: a routed bank is replaced by a device bank of a few experts (GPU expert slots); the products read it through an ffn_moe_slots copy of the selection that the evaluation callback rewrites with slot indices, while the routing weights keep expert ids. llama_model_set_moe_remote: a CPU custom node (ffn_moe_remote) after the local experts' sum adds the experts other devices computed (expert parallelism); the router logits are then computed apart and kept as an output so that no in-place softmax overwrites them. ggml_cpu_set_expert_skip: MUL_MAT_ID writes zeros for the experts another device computes instead of computing them. Rows, not batch tokens, select the single-row path (a prompt's last layer keeps only its output rows)"
+      },
+      {
+        "file": "patches/llama.cpp/0010-qwen4exp-merged-projections-and-qwen4-tokenizer.patch",
+        "sha256": "5e019f10bc2b445323118b7cdf6d6fb8b72b8405e7b84da78156aa7510134e3f",
+        "purpose": "qwen4exp: merged [hc_down|hc_inject], [qkv|gate] and [beta|alpha] projections (Qwen4-35B-A3B) loaded when present and split after one product, separate weights otherwise (outputs bitwise equal to the separate form); the 'qwen4' pre-tokenizer (Qwen3.5 rules, ignore_merges); 40-layer model type"
       }
     ]
   },

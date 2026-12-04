@@ -253,7 +253,8 @@ int allowed_cpus() {
 // The weights the expert store's lookahead reads (ExpertStore::add_router_tensor).
 bool lookahead_weight(const char *name) {
     static constexpr const char *suffixes[] = {".ffn_gate_inp.weight", ".post_attention_norm.weight",
-                                               ".hc_ffn_norm.weight", ".hc_ffn_down.weight", ".hc_ffn_up.weight"};
+                                               ".hc_ffn_norm.weight", ".hc_ffn_down.weight", ".hc_ffn_up.weight",
+                                               ".hc_ffn_down_inject.weight"};
     const size_t length = std::strlen(name);
     return std::any_of(std::begin(suffixes), std::end(suffixes), [&](const char *suffix) {
         const size_t n = std::strlen(suffix);

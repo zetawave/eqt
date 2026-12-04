@@ -21,6 +21,9 @@ from make_moe_fixture import (F32, Q4_0, Q5_K, Q8_0, encode_string, encode_value
 IQ2_XS, IQ4_NL, BF16 = 17, 20, 30
 ARRAY, UINT32, UINT64 = 9, 4, 10
 DROPPED_PREFIXES = ("quantize.", "general.base_model", "general.repo_url", "general.quantized_by", "split.")
+# Per-layer lists sized for the target's depth and its MTP block (Qwen4-35B-A3B); without them the fixture's layers
+# follow full_attention_interval and it has no MTP block.
+DROPPED_KEYS = ("qwen4exp.attention.recurrent_layers", "qwen4exp.nextn_predict_layers")
 
 
 def random_iq2_xs(rng, rows, width):
@@ -48,6 +51,29 @@ def bf16_bytes(values):
 def encode_array(element_kind, values):
     fmt = {UINT32: "I", UINT64: "Q"}[element_kind]
     return struct.pack("<IQ", element_kind, len(values)) + struct.pack(f"<{len(values)}{fmt}", *values)
+
+
+MERGED = (("hc_attn_down", "hc_attn_inject", "hc_attn_down_inject"), ("hc_ffn_down", "hc_ffn_inject", "hc_ffn_down_inject"),
+          ("attn_qkv", "attn_gate", "attn_qkv_gate"), ("ssm_beta", "ssm_alpha", "ssm_beta_alpha"))
+
+
+def merge_projections(tensors):
+    """Stores each pair of projections that read the same input as one [a | b] weight, as Qwen4-35B-A3B does.
+
+    Rows are independent blocks, so the merged bytes are the two parts' bytes in order; both parts must share a type.
+    """
+    by_name = {name: (shape, kind, data) for name, shape, kind, data in tensors}
+    merged, consumed = {}, set()
+    for name in by_name:
+        for first, second, target in MERGED:
+            if name.endswith(f".{first}.weight"):
+                prefix = name[:-len(f"{first}.weight")]
+                (shape_a, kind_a, data_a), (shape_b, kind_b, data_b) = by_name[name], by_name[f"{prefix}{second}.weight"]
+                if kind_a != kind_b or shape_a[0] != shape_b[0]:
+                    raise ValueError(f"Cannot merge {name}: parts differ in type or width")
+                merged[name] = (f"{prefix}{target}.weight", [shape_a[0], shape_a[1] + shape_b[1]], kind_a, data_a + data_b)
+                consumed.add(f"{prefix}{second}.weight")
+    return [merged.get(t[0], t) for t in tensors if t[0] not in consumed]
 
 
 def build(config, rng):
@@ -88,7 +114,10 @@ def build(config, rng):
         p = f"blk.{layer}."
         for module in ("attn", "ffn"):
             mixer(p + "hc_" + module)
-            f32(p + f"hc_{module}_inject.weight", [hc_dim, hc], 0.05 * rng.standard_normal(hc_dim * hc))
+            if config["inject_q8"]:
+                q8(p + f"hc_{module}_inject.weight", hc_dim, hc)
+            else:
+                f32(p + f"hc_{module}_inject.weight", [hc_dim, hc], 0.05 * rng.standard_normal(hc_dim * hc))
         if (layer + 1) % config["full_attention_interval"]:
             q5k(p + "attn_qkv.weight", e, qkv)
             q5k(p + "attn_gate.weight", e, value_dim)
@@ -135,11 +164,17 @@ def main():
     parser.add_argument("--manifest", default="configs/flash-next-model.json")
     parser.add_argument("--output", default="models/eqt-tiny-qwen4exp.gguf")
     parser.add_argument("--seed", type=int, default=20261019)
+    parser.add_argument("--inject-q8", action="store_true",
+                        help="Store the hyper-connection inject weights as Q8_0, the type of the down weights")
+    parser.add_argument("--merge-projections", action="store_true",
+                        help="Write merged [down|inject], [qkv|gate] and [beta|alpha] weights (requires --inject-q8)")
     parser.add_argument("--indexer-top-k", type=int, default=16,
                         help="Sparse-attention budget in cells; the default is shorter than the test prompts")
     args = parser.parse_args()
     if args.indexer_top_k < 4 or args.indexer_top_k % 4:
         parser.error("--indexer-top-k must be a positive multiple of the compress ratio 4")
+    if args.merge_projections and not args.inject_q8:
+        parser.error("--merge-projections requires --inject-q8: merged parts must share a type")
     header = Path(args.header)
     expected = json.loads(Path(args.manifest).read_text(encoding="utf-8"))["files"][0]["header"]
     if hashlib.sha256(header.read_bytes()).hexdigest() != expected["sha256"]:
@@ -149,7 +184,7 @@ def main():
     config = dict(embedding=256, expert_ff=64, shared_ff=64, experts=16, experts_used=4, layers=8, heads=4, kv_heads=2,
                   head_dim=64, ssm_state=32, ssm_groups=2, ssm_dt_rank=4, conv_kernel=4, full_attention_interval=4,
                   hc=4, hc_rank=64, indexer_heads=2, indexer_dim=64, ple_layers=[1], ple_ngram=3, ple_heads_per_ngram=4,
-                  ple_dim=32, ple_conv_kernel=4)
+                  ple_dim=32, ple_conv_kernel=4, inject_q8=args.inject_q8, merge_projections=args.merge_projections)
     # Small prime vocabularies per hash head; the table is padded to a multiple of 512 rows like the converter's.
     primes = [1009, 1013, 1019, 1021, 1031, 1033, 1039, 1049, 1051, 1061, 1063, 1069, 1087, 1091, 1093, 1097]
     offsets = [sum(primes[:i]) for i in range(len(primes))]
@@ -177,7 +212,7 @@ def main():
               "ple.head_vocab_sizes": (UINT64, primes)}
     metadata, vocab = [], None
     for key, kind, raw in source:
-        if key.startswith(DROPPED_PREFIXES):
+        if key.startswith(DROPPED_PREFIXES) or key in DROPPED_KEYS:
             continue
         short = key.removeprefix(arch)
         if short in overrides:
@@ -198,6 +233,8 @@ def main():
         raise ValueError(f"Target header lacks expected keys: {sorted(overrides) + sorted(arrays)}")
     config["vocab"] = vocab
     tensors = build(config, np.random.default_rng(args.seed))
+    if args.merge_projections:
+        tensors = merge_projections(tensors)
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     write(output, metadata, tensors)

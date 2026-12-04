@@ -131,6 +131,9 @@ data class CatalogModel(
 }
 
 object Catalog {
+    // SHA-256 of the merged UD-Q5_K_XL file (configs/qwen4-35b-model.json).
+    private const val QWEN4_35B_Q5_SHA256 = "2d87a5961681beeab34f16b97b07ba225fc6b3059fbfd98c8c6d6a01e0840e97"
+
     // Unsloth's F16 conversion of the Qwen3.6 vision encoder, shared by both 35B builds (same repository and
     // revision as the language weights).
     private val qwen36Projector = Artifact(
@@ -148,6 +151,16 @@ object Catalog {
         repository = "unsloth/Qwen3.8-Flash-Next-GGUF", revision = "766911a6b7369840a91dbcd95f9f997acaab6cd6",
         file = "mmproj-F16.gguf", sizeBytes = 904_004_000L,
         sha256 = "1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980",
+        unmeteredOnly = true,
+    )
+
+    // Unsloth's F16 conversion of the Qwen4 35B-A3B vision encoder (an unmodified Qwen3-VL ViT), from the same
+    // repository and revision as the language weights.
+    private val qwen4_35bProjector = Artifact(
+        id = "qwen4-35b-a3b-mmproj-f16", name = "Qwen4 35B-A3B image support",
+        repository = "unsloth/Qwen4-35B-A3B-GGUF", revision = "85a51187d937d87d799be9a10fa30732ee31432c",
+        file = "mmproj-F16.gguf", sizeBytes = 899_283_200L,
+        sha256 = "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6",
         unmeteredOnly = true,
     )
 
@@ -248,6 +261,34 @@ object Catalog {
                 ArtifactPart("UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00003.gguf", 28_878_402_944L),
             ),
             headerBytes = 11_024_320L, headerSha256 = "2106fcb2ff86c4addea4ecec7895300bbac4ef28c5d42db4742b3181a56ca31a",
+        ),
+        // Qwen4 35B-A3B (qwen4exp like Flash-Next, with merged projections and one MTP block) in Unsloth's UD-Q5_K_XL
+        // build: two gguf-split shards, the second only the n-gram table (Q5_1), merged as for Flash-Next
+        // (configs/qwen4-35b-model.json). Figures from the file's tensor list, not yet measured on a phone.
+        CatalogModel(
+            id = "qwen4-35b-a3b-ud-q5kxl", name = "Qwen4 35B-A3B · Q5_K_XL",
+            taglineRes = R.string.model_tagline_qwen4_35b_q5,
+            descriptionRes = R.string.model_description_qwen4_35b_q5,
+            repository = "unsloth/Qwen4-35B-A3B-GGUF", revision = "85a51187d937d87d799be9a10fa30732ee31432c",
+            file = "Qwen4-35B-A3B-UD-Q5_K_XL.gguf", sizeBytes = 43_198_980_768L,
+            sha256 = QWEN4_35B_Q5_SHA256,
+            // Shared weights 2,442 MiB (Q8_0/Q6_K; token embedding mapped), DeltaNet state about 65 MiB.
+            license = "Apache-2.0", streamed = true, residentMiB = 2560, contextMiBPer1k = 25, trainedContext = 1_048_576,
+            // Ten QSA layers with 2 KV heads of 256: 20 KiB per token of keys and values on storage, indexer rows in memory.
+            kvStorageMiBPer1k = 20, kvMemoryMiBPer1k = 5,
+            projector = qwen4_35bProjector, badge = "35B",
+            // 256 experts, top-8: 562-630 MiB of routed experts per layer. Compute buffers not yet measured; Flash-Next's
+            // figure is the bound. Load options carried over from Flash-Next (same architecture, exact), not yet
+            // measured on this model.
+            stream = StreamProfile(layerExpertsMiB = 630, experts = 256, expertsUsed = 8, computeMiBPer512 = 540,
+                tuning = mapOf("prefill_prefetch_min_coverage" to 0.9, "speculative_pool" to true,
+                    "lookahead_layers" to 2, "lookahead2_count" to 4, "read_priority" to true, "prefetch_inflight" to 2,
+                    "expert_pack_split" to 2, "lookahead_router_q8" to true), speedCacheMiB = 2048),
+            parts = listOf(
+                ArtifactPart("UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640L),
+                ArtifactPart("UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf", 15_360_344_256L),
+            ),
+            headerBytes = 11_006_624L, headerSha256 = "3d5b8ea32218c46f8a9a44f42862c78e43b66c1e97fb9533af67f25974b42be9",
         ),
     )
 

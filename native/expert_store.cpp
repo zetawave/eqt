@@ -836,7 +836,9 @@ void ExpertStore::add_router_tensor(ggml_tensor *tensor, const void *bytes) {
     static constexpr std::pair<const char *, Kind> suffixes[] = {
         {".ffn_gate_inp.weight", Kind::router}, {".post_attention_norm.weight", Kind::norm},
         {".hc_ffn_norm.weight", Kind::mixer_norm}, {".hc_ffn_down.weight", Kind::mixer_down},
-        {".hc_ffn_up.weight", Kind::mixer_up}};
+        {".hc_ffn_up.weight", Kind::mixer_up},
+        // Qwen4-35B-A3B stores [hc_ffn_down | hc_ffn_inject] as one weight; the lookahead reads only the down rows.
+        {".hc_ffn_down_inject.weight", Kind::mixer_down}};
     int index = -1;
     const char *name = ggml_get_name(tensor);
     const auto *match = std::find_if(std::begin(suffixes), std::end(suffixes),
@@ -1001,11 +1003,13 @@ void ExpertStore::finalize(int experts_used, float norm_epsilon) {
         effective_budget_ += static_cast<uint64_t>(layer->quota) * layer->entry_bytes;
         decode_budget_ += static_cast<uint64_t>(layer->decode_quota) * layer->entry_bytes;
         max_experts = std::max(max_experts, layer->experts);
-        // A mixer must map `streams` streams of the router's width through one rank and back.
+        // A mixer must map `streams` streams of the router's width through one rank and back. A merged down
+        // weight carries `streams` inject rows after the rank rows.
         const auto *down = layer->mixer_down, *up = layer->mixer_up;
         const int64_t total = static_cast<int64_t>(layer->width) * layer->streams;
         const bool mixer = layer->mixer_norm && down && up && layer->streams > 1 && down->ne[0] == total &&
-                           up->ne[1] == total && up->ne[0] == down->ne[1];
+                           up->ne[1] == total &&
+                           (up->ne[0] == down->ne[1] || up->ne[0] + layer->streams == down->ne[1]);
         if (!mixer) {
             layer->streams = 0;
         }
@@ -1016,7 +1020,7 @@ void ExpertStore::finalize(int experts_used, float norm_epsilon) {
         if (layer->router && mixer) {
             mix_normed_.resize(std::max<size_t>(mix_normed_.size(), total));
             mix_gate_.resize(std::max<size_t>(mix_gate_.size(), total));
-            mix_low_.resize(std::max<size_t>(mix_low_.size(), down->ne[1]));
+            mix_low_.resize(std::max<size_t>(mix_low_.size(), up->ne[0]));
             const size_t widest = static_cast<size_t>(std::max<int64_t>(total, down->ne[1]));
             quant_.resize(std::max(quant_.size(), widest));
             quant_scales_.resize(std::max(quant_scales_.size(), widest / 32));
@@ -2330,8 +2334,9 @@ void ExpertStore::mix(const Layer &layer, const float *x, float *out, bool use_g
         }
         return;
     }
-    project(layer.mixer_down, layer.mixer_down_data, normed, low);
-    for (int64_t j = 0; j < layer.mixer_down->ne[1]; ++j) {
+    const int64_t rank = layer.mixer_up->ne[0];
+    project(layer.mixer_down, layer.mixer_down_data, normed, low, rank);
+    for (int64_t j = 0; j < rank; ++j) {
         const float v = low[j] * inverse;
         low[j] = v / (1.0f + std::exp(-v));
     }
@@ -2339,8 +2344,10 @@ void ExpertStore::mix(const Layer &layer, const float *x, float *out, bool use_g
     simd::gated_mean(normed, gate, out, width, streams);
 }
 
-void ExpertStore::project(const ggml_tensor *weights, const void *weights_data, const float *x, float *out) {
-    const size_t n = static_cast<size_t>(weights->ne[0]), rows = static_cast<size_t>(weights->ne[1]);
+void ExpertStore::project(const ggml_tensor *weights, const void *weights_data, const float *x, float *out,
+                          int64_t first_rows) {
+    const size_t n = static_cast<size_t>(weights->ne[0]);
+    const size_t rows = static_cast<size_t>(first_rows < 0 ? weights->ne[1] : std::min(first_rows, weights->ne[1]));
     const size_t chunk = row_chunk(rows);
     if (weights->type == GGML_TYPE_F32) {
         const auto *data = static_cast<const float *>(weights_data);

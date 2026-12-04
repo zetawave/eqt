@@ -26,15 +26,16 @@ index 1112ad8..b5c5dc3 100644
  ggml_tensor * llm_graph_context::build_rs(
          ggml_tensor * s,
          ggml_tensor * state_copy,
-@@ -3666,6 +3683,21 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -3666,6 +3683,22 @@ ggml_tensor * llm_graph_context::build_rs(
          const llm_graph_get_rows_fn & get_state_rows) const {
      const auto * kv_state = inp->mctx;
  
 +    // [EQUITY] One token of one sequence in one cell, without rollback slots (decoding): the state is read in place
 +    // from the cache row its new state is written back to, so no gather copies it. The row first receives its
 +    // source state when that is another row (a new sequence's zeroed row). Its only reader runs before that write.
++    // The copy is a CPU custom operation: states offloaded with the KV cache (offload_kqv) take the gather below.
 +    if (!get_state_rows && n_seqs == 1 && ubatch.n_seq_tokens == 1 && kv_state->get_n_rs() == 1 &&
-+        cparams.n_rs_seq == 0) {
++        cparams.n_rs_seq == 0 && !cparams.offload_kqv) {
 +        const uint32_t head = kv_state->get_head();
 +        const llm_graph_get_rows_fn in_place = [head, state_size](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
 +            ggml_tensor * row = ggml_view_2d(ctx, states, state_size, 1, states->nb[1], head*states->nb[1]);

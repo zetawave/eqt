@@ -1,5 +1,18 @@
 # Progress — 2026-10-06
 
+## Qwen4 35B-A3B (UD-Q5_K_XL): engine support and catalog entry — 2026-12-04
+
+- **Model (from the pinned header, `configs/qwen4-35b-model.json`).** `qwen4exp` like Flash-Next: 40 layers plus one MTP block, 256 experts with 8 per token plus a shared expert, Gated DeltaNet with QSA every fourth layer, four hyper-connection streams, a 20.5B-parameter n-gram table (PLE, layer 1, rows of 128) and a 1M-token trained context. Unsloth's UD-Q5_K_XL: routed experts Q5_K/Q6_K (23.1 GiB, 562–630 MiB per layer), shared weights Q8_0/Q6_K (2.44 GiB), n-gram table Q5_1 (15.4 GB, its own shard). The artifact is the gguf-split merge of the two shards, 43,198,980,768 bytes.
+- **What the pinned llama.cpp lacked (patch 0010).** The file stores three pairs of projections that read the same input as one weight: `[hc_down | hc_inject]`, `[attn_qkv | attn_gate]` and `[ssm_beta | ssm_alpha]`. The loader takes the merged weight when present and the parts otherwise (Flash-Next); the graph splits one product into row views. The `qwen4` pre-tokenizer is Qwen3.5's with `ignore_merges`. Order of the parts follows upstream llama.cpp (ggml-org/llama.cpp 74e7f44, the Qwen4 merge).
+- **Engine.** The lookahead reads the down rows of a merged `hc_ffn_down_inject` weight.
+- **Checks (host):**
+  - Fixture twins with identical weights, separate and merged (`make_qwen4exp_fixture.py --inject-q8 [--merge-projections]`): first logits bitwise equal and the same 24 greedy tokens, resident at batch 128 and 16 and streamed with the two-layer lookahead; the lookahead predicted the same experts (644, 586 correct).
+  - `verify_streaming.py`: all 80 cases on the existing fixtures (Flash-Next's path unchanged) and 25 streamed-versus-resident cases on the merged fixture, all bitwise.
+  - Tokenizer against the official `tokenizer-compat/tokenizer.json` (Qwen/Qwen4-35B-A3B 849378c): identical ids on plain text (Italian, code, numbers, emoji, CJK, whitespace). `<think>` stays text (361 26003 29), as the official Qwen4 encoder does.
+  - Chat template rendered by the engine: same prompt length as transformers' rendering, thinking on and off.
+- **App.** Catalog entry `qwen4-35b-a3b-ud-q5kxl` (streamed, merged download, image support) with Flash-Next's exact load options carried over; none of its figures are measured on a phone yet, and linked-device layer windows stay off for it.
+- Not yet established: real-model output on the host or phone, speed, memory, quality against BF16. MTP is not used.
+
 ## Linked devices on Flash-Next: expert parallelism and a PC GPU node — 2026-10-27
 
 - **Built (patch 0009, opt-in):**

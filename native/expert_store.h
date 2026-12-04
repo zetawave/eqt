@@ -247,7 +247,7 @@ class ExpertStore {
         // `streams` residual streams, each RMS-normed with its own weights and gated elementwise through a
         // low-rank projection. The lookahead recomputes it with these weights (Q8_0 or F32, as stored).
         const float *mixer_norm = nullptr;       // [streams][width], F32
-        const ggml_tensor *mixer_down = nullptr; // streams * width -> rank
+        const ggml_tensor *mixer_down = nullptr; // streams * width -> rank (its first rank rows when merged)
         const ggml_tensor *mixer_up = nullptr;   // rank -> streams * width
         const void *mixer_down_data = nullptr, *mixer_up_data = nullptr; // their data, or the store's host copies
         int streams = 0;
@@ -368,7 +368,8 @@ class ExpertStore {
     static size_t lookahead_width(const Layer &layer);
     // The router input of `layer` computed from one row of residual streams.
     void mix(const Layer &layer, const float *streams, float *out, bool use_gate);
-    void project(const ggml_tensor *weights, const void *data, const float *x, float *out);
+    // The first `rows` rows of weights times x; rows < 0 means every row.
+    void project(const ggml_tensor *weights, const void *data, const float *x, float *out, int64_t rows = -1);
     // Prompt batches: makes room for `bytes` more by evicting other layers' resident entries, those whose next
     // use in a layer-ordered sweep lies furthest ahead first, so a layer's whole working set fits the budget.
     void borrow(int layer_index, uint64_t bytes);
