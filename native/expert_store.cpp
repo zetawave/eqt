@@ -724,6 +724,9 @@ bool ExpertStore::maps(const ggml_tensor *tensor) const {
 }
 
 bool ExpertStore::map_tensor(ggml_tensor *tensor) const {
+    if (std::strcmp(ggml_get_name(tensor), "token_embd.weight") == 0) {
+        token_embd_ = tensor;
+    }
     const uint64_t offset = source_offset(ggml_get_name(tensor));
     auto *begin = reinterpret_cast<uint8_t *>(round_down(reinterpret_cast<uintptr_t>(tensor->data), map_granularity));
     const size_t size = round_up(offset % map_granularity + ggml_nbytes(tensor), map_granularity);
@@ -749,12 +752,20 @@ bool ExpertStore::map_tensor(ggml_tensor *tensor) const {
         }
     }
     // Split the placeholder so this tensor's range is one placeholder of its own, then replace it with the view.
+    // VirtualQuery reports the queried page as BaseAddress; the placeholder itself starts at AllocationBase, so a
+    // range inside a larger placeholder must be cut from both sides.
     MEMORY_BASIC_INFORMATION info{};
     if (!VirtualQuery(begin, &info, sizeof(info)) || info.State != MEM_RESERVE) {
         return false;
     }
-    if ((info.BaseAddress != begin || info.RegionSize != size) &&
-        !VirtualFree(begin, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+    auto *start = static_cast<uint8_t *>(info.AllocationBase);
+    if (start != begin && !VirtualFree(start, static_cast<size_t>(begin - start), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+        return false;
+    }
+    if (!VirtualQuery(begin, &info, sizeof(info)) || info.State != MEM_RESERVE || info.RegionSize < size) {
+        return false;
+    }
+    if (info.RegionSize != size && !VirtualFree(begin, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
         return false;
     }
     return api.map(mapping, GetCurrentProcess(), begin, round_down(offset, map_granularity), size,
@@ -1900,6 +1911,10 @@ bool ExpertStore::ensure(int layer_index, const ggml_tensor *ids, const char *id
             const bool correct = layer.seen[layer.prediction[i]] == epoch_;
             const int rank = std::min<int>(layer.prediction_rank[i], 15);
             stats_.predicted_correct += correct;
+            if (decode_phase_ && layer_index >= 0 && layer_index < Stats::layer_counters) {
+                ++stats_.layer_predicted[layer_index];
+                stats_.layer_predicted_correct[layer_index] += correct;
+            }
             ++stats_.rank_predicted[rank];
             stats_.rank_correct[rank] += correct;
         }
@@ -1944,6 +1959,9 @@ bool ExpertStore::ensure(int layer_index, const ggml_tensor *ids, const char *id
         } else if (entry.state == State::loading) {
             ++stats_.inflight_hits;
             stats_.decode_inflight_hits += decode_phase_;
+            if (decode_phase_ && layer_index >= 0 && layer_index < Stats::layer_counters) {
+                ++stats_.layer_inflight[layer_index];
+            }
             queued_reads = true;
         } else {
             ++stats_.misses;
@@ -2004,6 +2022,10 @@ bool ExpertStore::ensure(int layer_index, const ggml_tensor *ids, const char *id
     if (decode) {
         stats_.decode_demanded += demand_.size();
         stats_.decode_misses += missing_.size();
+        if (layer_index >= 0 && layer_index < Stats::layer_counters) {
+            stats_.layer_demanded[layer_index] += demand_.size();
+            stats_.layer_misses[layer_index] += missing_.size();
+        }
         stats_.decode_read_bytes += missing_.size() * layer.entry_bytes;
     }
     // Overlapped reads never bridge resident experts: compute may read those while the run is in flight.
@@ -2023,7 +2045,8 @@ bool ExpertStore::ensure(int layer_index, const ggml_tensor *ids, const char *id
         }
         prefetch_layer_ = -1;
         if (auto *after = layer_at(early_layer_)) {
-            issue_reads_ahead(*after, after->early_prediction, after->early_rank, options_.lookahead2_count, true);
+            issue_reads_ahead(*after, after->early_prediction, after->early_rank, options_.lookahead2_count, true,
+                                  after->early_rows);
         }
         early_layer_ = -1;
     }
@@ -2127,7 +2150,8 @@ void ExpertStore::predictor() {
             }
             predict_after(layer, predict_input_.data(), rows, width * sizeof(float));
             if (auto *after = layer_at(early_layer_); after && !cancelled_.load()) {
-                issue_reads_ahead(*after, after->early_prediction, after->early_rank, options_.lookahead2_count, true);
+                issue_reads_ahead(*after, after->early_prediction, after->early_rank, options_.lookahead2_count, true,
+                                  after->early_rows);
                 if (hint) {
                     remote_->hint(early_layer_, after->early_prediction.data(), after->early_prediction.size());
                 }
@@ -2239,6 +2263,7 @@ void ExpertStore::predict(int layer_index, const float *rows, int64_t count_rows
     // top-k are read last.
     score(*next, rows, count_rows, row_bytes, options_.lookahead_gate, next->prediction, next->prediction_rank);
     next->prediction_valid = true;
+    next->prediction_rows = static_cast<int>(count_rows);
     prefetch_layer_ = layer_index + 1;
     stats_.predict_ms += since(start);
 }
@@ -2253,6 +2278,7 @@ void ExpertStore::predict_after(int layer_index, const float *rows, int64_t coun
     const auto start = Clock::now();
     score(*after, rows, count_rows, row_bytes, false, after->early_prediction, after->early_rank);
     after->early_valid = true;
+    after->early_rows = static_cast<int>(count_rows);
     early_layer_ = layer_index + 2;
     stats_.predict_ms += since(start);
 }
@@ -2308,6 +2334,19 @@ void ExpertStore::score(Layer &target, const float *rows, int64_t count_rows, si
                 rank = std::min<uint8_t>(rank, static_cast<uint8_t>(std::min(i, 255)));
             }
         }
+    }
+    // Several rows (a verification batch): every row's best candidates are read before any row's weaker ones.
+    // Stable insertion sort by rank, in place; at most max_lookahead_rows * count entries.
+    for (size_t i = 1; i < prediction.size(); ++i) {
+        const int expert = prediction[i];
+        const uint8_t rank = ranks[i];
+        size_t j = i;
+        for (; j > 0 && ranks[j - 1] > rank; --j) {
+            prediction[j] = prediction[j - 1];
+            ranks[j] = ranks[j - 1];
+        }
+        prediction[j] = expert;
+        ranks[j] = rank;
     }
 }
 
@@ -2390,11 +2429,11 @@ void ExpertStore::borrow(int layer_index, uint64_t bytes) {
 }
 
 void ExpertStore::issue_prefetch(Layer &layer) {
-    issue_reads_ahead(layer, layer.prediction, layer.prediction_rank, options_.prefetch_count, false);
+    issue_reads_ahead(layer, layer.prediction, layer.prediction_rank, options_.prefetch_count, false, layer.prediction_rows);
 }
 
 void ExpertStore::issue_reads_ahead(Layer &layer, const std::vector<int> &prediction, const std::vector<uint8_t> &ranks,
-                                    int limit, bool early) {
+                                    int limit, bool early, int rows) {
     if (!early && options_.read_priority && options_.lookahead_layers > 1) {
         // Reads the two-layer lookahead queued for experts this closer prediction also lists are needed sooner.
         stats_.confirmed_reads += move_queued(layer, queue_next, &prediction);
@@ -2417,7 +2456,8 @@ void ExpertStore::issue_reads_ahead(Layer &layer, const std::vector<int> &predic
             continue; // Prediction never refreshes recency of resident entries.
         }
         if (options_.speculative_pool) {
-            if (layer.pooled >= experts_used_ + options_.prefetch_extra) {
+            // One selection's worth of pooled experts per predicted row.
+            if (layer.pooled >= (experts_used_ + options_.prefetch_extra) * std::max(rows, 1)) {
                 return;
             }
             entry.pooled = true;
@@ -2942,6 +2982,7 @@ Json ExpertStore::configuration() const {
         {"read_priority", options_.read_priority},
         {"prefetch_inflight", options_.prefetch_inflight},
         {"lookahead_router_q8", options_.lookahead_router_q8},
+        {"embedding_lookahead", options_.embedding_lookahead},
         {"demand_io_threads", std::min(options_.demand_threads, options_.io_threads - 1)},
         {"awake_demand_io_threads", little_cpus_.size() >= 2 ? std::min(options_.awake_demand_threads, std::min(options_.demand_threads, options_.io_threads - 1)) : 0},
         {"coalesce_kib", options_.coalesce_kib},
@@ -3060,6 +3101,45 @@ bool ExpertStore::dispatch_remote(int layer_index, const ggml_tensor *selection,
     return true;
 }
 
+void ExpertStore::hint_tokens(const int32_t *tokens, int count) {
+    Layer *first = layer_at(0);
+    const ggml_tensor *embedding = token_embd_;
+    if (!options_.embedding_lookahead || !options_.prefetch || !decode_phase_ || !embedding || !first ||
+        first->banks.empty() || !first->router || !(first->norm || first->streams) || count <= 0 ||
+        count > max_lookahead_rows) {
+        return;
+    }
+    const auto *traits = ggml_get_type_traits(embedding->type);
+    const int64_t width = embedding->ne[0];
+    const size_t streams = first->streams > 0 ? static_cast<size_t>(first->streams) : 1;
+    const size_t row = lookahead_width(*first);
+    if (!traits->to_float || width != first->width || row != streams * static_cast<size_t>(width)) {
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= embedding->ne[1]) {
+            return;
+        }
+    }
+    wait_predictor(); // the scratch buffers are the predictor's
+    const auto start = Clock::now();
+    hint_rows_.resize(row * static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        float *out = hint_rows_.data() + static_cast<size_t>(i) * row;
+        traits->to_float(static_cast<const char *>(embedding->data) + static_cast<size_t>(tokens[i]) * embedding->nb[1],
+                         out, width);
+        for (size_t s = 1; s < streams; ++s) {
+            std::copy(out, out + width, out + s * static_cast<size_t>(width));
+        }
+    }
+    score(*first, hint_rows_.data(), count, row * sizeof(float), options_.lookahead_gate, first->prediction,
+          first->prediction_rank);
+    first->prediction_valid = true;
+    first->prediction_rows = count;
+    issue_prefetch(*first);
+    stats_.predict_ms += since(start);
+}
+
 void ExpertStore::prefetch_hint(int layer_index, const int32_t *experts, int count) {
     auto *layer = layer_at(layer_index);
     if (!layer || layer->banks.empty() || count <= 0) {
@@ -3114,6 +3194,20 @@ Json ExpertStore::statistics() const {
             {"decode_hits", stats_.decode_hits},
             {"decode_prefetch_hits", stats_.decode_prefetch_hits},
             {"decode_inflight_hits", stats_.decode_inflight_hits},
+            {"decode_by_layer", [&] {
+                 const int count = std::min<int>(static_cast<int>(layers_.size()), Stats::layer_counters);
+                 Json demanded = Json::array(), misses = Json::array(), inflight = Json::array();
+                 Json predicted = Json::array(), correct = Json::array();
+                 for (int i = 0; i < count; ++i) {
+                     demanded.push_back(stats_.layer_demanded[i]);
+                     misses.push_back(stats_.layer_misses[i]);
+                     inflight.push_back(stats_.layer_inflight[i]);
+                     predicted.push_back(stats_.layer_predicted[i]);
+                     correct.push_back(stats_.layer_predicted_correct[i]);
+                 }
+                 return Json{{"demanded", demanded}, {"misses", misses}, {"inflight_hits", inflight},
+                             {"predicted", predicted}, {"predicted_correct", correct}};
+             }()},
             {"decode_read_bytes", stats_.decode_read_bytes},
             {"decode_io_wait_ms", stats_.decode_io_wait_ms},
             {"overlapped_layers", stats_.overlapped_layers},

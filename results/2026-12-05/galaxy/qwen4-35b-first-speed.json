@@ -1,0 +1,444 @@
+{
+ "date": "2026-12-05",
+ "device": "Galaxy S24+ (SM-S926B, Exynos 2400), USB power, CLI as the app user",
+ "model": "Qwen4-35B-A3B-UD-Q5_K_XL.gguf (configs/qwen4-35b-model.json), GGUF without expert pack",
+ "common_load": {
+  "context": 4096,
+  "batch": 128,
+  "threads": 6,
+  "expert_streaming": true,
+  "direct_io": true,
+  "io_threads": 16,
+  "speculative_pool": true,
+  "lookahead_layers": 2,
+  "lookahead2_count": 4,
+  "read_priority": true,
+  "prefetch_inflight": 2,
+  "expert_pack_split": 2,
+  "lookahead_router_q8": true
+ },
+ "notes": [
+  "Single short runs, one load each; thermal status 0, then 1 after the 256-token run. Plain runs drift by about 10% (4.65-5.21 tokens/s), so small effects are not attributable.",
+  "MTP runs use the build with patch 0011; before it the first MTP batch crashed.",
+  "Energy and answer quality were not measured (null). MTP and plain token ids differ (batch-shape rounding); not a bitwise-equivalence claim."
+ ],
+ "kernel_column_scaling_6_threads": {
+  "q8_0": [
+   1.0,
+   1.04,
+   1.28,
+   1.46
+  ],
+  "q5_K": [
+   1.0,
+   1.3,
+   1.94,
+   2.26
+  ],
+  "q6_K": [
+   1.0,
+   1.23,
+   1.85,
+   2.02
+  ],
+  "note": "eqt-kernel-bench 6 1,2,3,4, shape 2048x4096, cost relative to one column; q8_0 multi-column results are not bitwise equal to one column (max relative error 3.8e-7)"
+ },
+ "runs": [
+  {
+   "arm": "ab1/0-json_expert_cache_",
+   "load_overrides": {
+    "expert_cache_mib": 2560,
+    "prefetch": false,
+    "speculative_pool": false,
+    "lookahead_layers": 1
+   },
+   "prompt": "Spiega in italiano, in un paragrafo, perch\u00e9 il cielo \u00e8 blu e perch\u00e9 al tramonto ",
+   "max_tokens": 64,
+   "profile_ops": false,
+   "generated_tokens": 64,
+   "decode_tokens_per_second": 4.278,
+   "token_latency_p50_ms": 219.4,
+   "decode_demanded_experts": 20160,
+   "decode_hits": 15691,
+   "decode_misses": 4469,
+   "decode_io_mb_per_token": 163.4,
+   "demand_mb_per_step": 163.4,
+   "speculative_mb_per_step": 0.0,
+   "compute_wait_ms_per_step_per_thread": 100.0,
+   "io_busy_ms_per_token": 112.5,
+   "peak_rss_gib": 5.29,
+   "speculative": null,
+   "token_ids_sha256": "faeab5c9ba91eaac7caf705e6c17d166730440b5e577e34060b4ab1161f5fb29",
+   "op_profile_top": null
+  },
+  {
+   "arm": "ab1/1-json_expert_cache_",
+   "load_overrides": {
+    "expert_cache_mib": 2560,
+    "prefetch": true,
+    "speculative_pool": true,
+    "lookahead_layers": 2,
+    "topk_in_graph": true
+   },
+   "prompt": "Spiega in italiano, in un paragrafo, perch\u00e9 il cielo \u00e8 blu e perch\u00e9 al tramonto ",
+   "max_tokens": 64,
+   "profile_ops": false,
+   "generated_tokens": 64,
+   "decode_tokens_per_second": 4.156,
+   "token_latency_p50_ms": 216.2,
+   "decode_demanded_experts": 20160,
+   "decode_hits": 16795,
+   "decode_misses": 1609,
+   "decode_io_mb_per_token": 233.1,
+   "demand_mb_per_step": 95.7,
+   "speculative_mb_per_step": 137.3,
+   "compute_wait_ms_per_step_per_thread": 64.9,
+   "io_busy_ms_per_token": 162.9,
+   "peak_rss_gib": 5.28,
+   "speculative": null,
+   "token_ids_sha256": "faeab5c9ba91eaac7caf705e6c17d166730440b5e577e34060b4ab1161f5fb29",
+   "op_profile_top": null
+  },
+  {
+   "arm": "ab1/2-json_expert_cache_",
+   "load_overrides": {
+    "expert_cache_mib": 2560,
+    "prefetch": true,
+    "speculative_pool": true,
+    "lookahead_layers": 1
+   },
+   "prompt": "Spiega in italiano, in un paragrafo, perch\u00e9 il cielo \u00e8 blu e perch\u00e9 al tramonto ",
+   "max_tokens": 64,
+   "profile_ops": false,
+   "generated_tokens": 64,
+   "decode_tokens_per_second": 4.343,
+   "token_latency_p50_ms": 208.2,
+   "decode_demanded_experts": 20160,
+   "decode_hits": 16718,
+   "decode_misses": 1668,
+   "decode_io_mb_per_token": 213.8,
+   "demand_mb_per_step": 98.1,
+   "speculative_mb_per_step": 115.7,
+   "compute_wait_ms_per_step_per_thread": 61.1,
+   "io_busy_ms_per_token": 142.6,
+   "peak_rss_gib": 5.29,
+   "speculative": null,
+   "token_ids_sha256": "faeab5c9ba91eaac7caf705e6c17d166730440b5e577e34060b4ab1161f5fb29",
+   "op_profile_top": null
+  },
+  {
+   "arm": "base/0-plain",
+   "load_overrides": {
+    "expert_cache_mib": 2048,
+    "prefetch": true,
+    "speculative_pool": true,
+    "lookahead_layers": 2
+   },
+   "prompt": "Spiega in italiano, in un paragrafo, perch\u00e9 il cielo \u00e8 blu e perch\u00e9 al tramonto ",
+   "max_tokens": 64,
+   "profile_ops": false,
+   "generated_tokens": 64,
+   "decode_tokens_per_second": 4.645,
+   "token_latency_p50_ms": 193.9,
+   "decode_demanded_experts": 20160,
+   "decode_hits": 16208,
+   "decode_misses": 1800,
+   "decode_io_mb_per_token": 252.5,
+   "demand_mb_per_step": 111.9,
+   "speculative_mb_per_step": 140.5,
+   "compute_wait_ms_per_step_per_thread": 75.0,
+   "io_busy_ms_per_token": 166.5,
+   "peak_rss_gib": 4.85,
+   "speculative": null,
+   "token_ids_sha256": "faeab5c9ba91eaac7caf705e6c17d166730440b5e577e34060b4ab1161f5fb29",
+   "op_profile_top": null
+  },
+  {
+   "arm": "cache/0-json_expert_cache_",
+   "load_overrides": {
+    "expert_cache_mib": 2560,
+    "prefetch": true,
+    "speculative_pool": true,
+    "lookahead_layers": 2
+   },
+   "prompt": "Spiega in italiano, in un paragrafo, perch\u00e9 il cielo \u00e8 blu e perch\u00e9 al tramonto ",
+   "max_tokens": 64,
+   "profile_ops": false,
+   "generated_tokens": 64,
+   "decode_tokens_per_second": 5.012,
+   "token_latency_p50_ms": 187.6,
+   "decode_demanded_experts": 20160,
+   "decode_hits": 16693,
+   "decode_misses": 1617,
+   "decode_io_mb_per_token": 230.5,
+   "demand_mb_per_step": 97.6,
+   "speculative_mb_per_step": 132.9,
+   "compute_wait_ms_per_step_per_thread": 62.3,
+   "io_busy_ms_per_token": 147.4,
+   "peak_rss_gib": 5.26,
+   "speculative": null,
+   "token_ids_sha256": "faeab5c9ba91eaac7caf705e6c17d166730440b5e577e34060b4ab1161f5fb29",
+   "op_profile_top": null
+  },
+  {
+   "arm": "cache/1-json_expert_cache_",
+   "load_overrides": {
+    "expert_cache_mib": 3072,
+    "prefetch": true,
+    "speculative_pool": true,
+    "lookahead_layers": 2
+   },
+   "prompt": "Spiega in italiano, in un paragrafo, perch\u00e9 il cielo \u00e8 blu e perch\u00e9 al tramonto ",
+   "max_tokens": 64,
+   "profile_ops": false,
+   "generated_tokens": 64,
+   "decode_tokens_per_second": 4.718,
+   "token_latency_p50_ms": 196.1,
+   "decode_demanded_experts": 20160,
+   "decode_hits": 17189,
+   "decode_misses": 1417,
+   "decode_io_mb_per_token": 208.8,
+   "demand_mb_per_step": 83.6,
+   "speculative_mb_per_step": 125.2,
+   "compute_wait_ms_per_step_per_thread": 54.7,
+   "io_busy_ms_per_token": 143.1,
+   "peak_rss_gib": 5.8,
+   "speculative": null,
+   "token_ids_sha256": "faeab5c9ba91eaac7caf705e6c17d166730440b5e577e34060b4ab1161f5fb29",
+   "op_profile_top": null
+  },
+  {
+   "arm": "long/0-json_expert_cache_",
+   "load_overrides": {
+    "expert_cache_mib": 2560,
+    "prefetch": true,
+    "speculative_pool": true,
+    "lookahead_layers": 2
+   },
+   "prompt": "Write a Python function that parses an ISO 8601 date string without using dateti",
+   "max_tokens": 256,
+   "profile_ops": false,
+   "generated_tokens": 256,
+   "decode_tokens_per_second": 3.82,
+   "token_latency_p50_ms": 247.4,
+   "decode_demanded_experts": 81600,
+   "decode_hits": 61583,
+   "decode_misses": 10108,
+   "decode_io_mb_per_token": 338.2,
+   "demand_mb_per_step": 148.3,
+   "speculative_mb_per_step": 189.9,
+   "compute_wait_ms_per_step_per_thread": 87.6,
+   "io_busy_ms_per_token": 211.5,
+   "peak_rss_gib": 5.35,
+   "speculative": null,
+   "token_ids_sha256": "a8703dbc5a7deb7faf7595e8cf8c13e1812417b81fc61fe67bbdd61a0eb5d950",
+   "op_profile_top": null
+  },
+  {
+   "arm": "mtp2560/0-json_expert_cache_",
+   "load_overrides": {
+    "expert_cache_mib": 2560,
+    "prefetch": true,
+    "speculative_pool": true,
+    "lookahead_layers": 2,
+    "mtp": true,
+    "draft_max": 1
+   },
+   "prompt": "Spiega in italiano, in un paragrafo, perch\u00e9 il cielo \u00e8 blu e perch\u00e9 al tramonto ",
+   "max_tokens": 64,
+   "profile_ops": false,
+   "generated_tokens": 64,
+   "decode_tokens_per_second": 5.093,
+   "token_latency_p50_ms": 290.4,
+   "decode_demanded_experts": 16785,
+   "decode_hits": 12902,
+   "decode_misses": 2142,
+   "decode_io_mb_per_token": 235.3,
+   "demand_mb_per_step": 223.0,
+   "speculative_mb_per_step": 207.2,
+   "compute_wait_ms_per_step_per_thread": 125.1,
+   "io_busy_ms_per_token": 145.7,
+   "peak_rss_gib": 5.59,
+   "speculative": {
+    "verification_steps": 35,
+    "drafted_tokens": 34,
+    "accepted_tokens": 29,
+    "acceptance_rate": 0.8529411764705882,
+    "tokens_per_step": 1.8285714285714285,
+    "draft_ms": 890.3930039999998,
+    "mtp_process_ms": 721.0569510000003
+   },
+   "token_ids_sha256": "ec9aa76cd37787a548d425ec1d6608d9af853211e4f9b399dec661a7d215b071",
+   "op_profile_top": null
+  },
+  {
+   "arm": "mtp/0-json_expert_cache_",
+   "load_overrides": {
+    "expert_cache_mib": 2048,
+    "prefetch": true,
+    "speculative_pool": true,
+    "lookahead_layers": 2,
+    "mtp": true,
+    "draft_max": 1
+   },
+   "prompt": "Spiega in italiano, in un paragrafo, perch\u00e9 il cielo \u00e8 blu e perch\u00e9 al tramonto ",
+   "max_tokens": 64,
+   "profile_ops": false,
+   "generated_tokens": 64,
+   "decode_tokens_per_second": 5.235,
+   "token_latency_p50_ms": 273.2,
+   "decode_demanded_experts": 16785,
+   "decode_hits": 12193,
+   "decode_misses": 2490,
+   "decode_io_mb_per_token": 261.2,
+   "demand_mb_per_step": 265.0,
+   "speculative_mb_per_step": 212.7,
+   "compute_wait_ms_per_step_per_thread": 146.8,
+   "io_busy_ms_per_token": 154.1,
+   "peak_rss_gib": 5.07,
+   "speculative": {
+    "verification_steps": 35,
+    "drafted_tokens": 34,
+    "accepted_tokens": 29,
+    "acceptance_rate": 0.8529411764705882,
+    "tokens_per_step": 1.8285714285714285,
+    "draft_ms": 805.6458940000001,
+    "mtp_process_ms": 680.886951
+   },
+   "token_ids_sha256": "ec9aa76cd37787a548d425ec1d6608d9af853211e4f9b399dec661a7d215b071",
+   "op_profile_top": null
+  },
+  {
+   "arm": "mtp/1-json_expert_cache_",
+   "load_overrides": {
+    "expert_cache_mib": 2560,
+    "prefetch": true,
+    "speculative_pool": true,
+    "lookahead_layers": 2
+   },
+   "prompt": "Spiega in italiano, in un paragrafo, perch\u00e9 il cielo \u00e8 blu e perch\u00e9 al tramonto ",
+   "max_tokens": 64,
+   "profile_ops": false,
+   "generated_tokens": 64,
+   "decode_tokens_per_second": 5.208,
+   "token_latency_p50_ms": 185.4,
+   "decode_demanded_experts": 20160,
+   "decode_hits": 16660,
+   "decode_misses": 1607,
+   "decode_io_mb_per_token": 230.0,
+   "demand_mb_per_step": 97.9,
+   "speculative_mb_per_step": 132.2,
+   "compute_wait_ms_per_step_per_thread": 57.6,
+   "io_busy_ms_per_token": 141.9,
+   "peak_rss_gib": 5.28,
+   "speculative": null,
+   "token_ids_sha256": "faeab5c9ba91eaac7caf705e6c17d166730440b5e577e34060b4ab1161f5fb29",
+   "op_profile_top": null
+  },
+  {
+   "arm": "mtp/2-json_expert_cache_",
+   "load_overrides": {
+    "expert_cache_mib": 2048,
+    "prefetch": true,
+    "speculative_pool": true,
+    "lookahead_layers": 2,
+    "mtp": true,
+    "draft_max": 2
+   },
+   "prompt": "Spiega in italiano, in un paragrafo, perch\u00e9 il cielo \u00e8 blu e perch\u00e9 al tramonto ",
+   "max_tokens": 64,
+   "profile_ops": false,
+   "generated_tokens": 64,
+   "decode_tokens_per_second": 3.941,
+   "token_latency_p50_ms": 0.7,
+   "decode_demanded_experts": 18261,
+   "decode_hits": 12488,
+   "decode_misses": 3690,
+   "decode_io_mb_per_token": 330.9,
+   "demand_mb_per_step": 407.7,
+   "speculative_mb_per_step": 298.2,
+   "compute_wait_ms_per_step_per_thread": 209.2,
+   "io_busy_ms_per_token": 196.5,
+   "peak_rss_gib": 5.14,
+   "speculative": {
+    "verification_steps": 30,
+    "drafted_tokens": 58,
+    "accepted_tokens": 34,
+    "acceptance_rate": 0.5862068965517241,
+    "tokens_per_step": 2.1333333333333333,
+    "draft_ms": 1519.3007409999998,
+    "mtp_process_ms": 734.1690579999998
+   },
+   "token_ids_sha256": "e21775c6cf708ddf65f890987f180c38c5aad69ecc5d11c4b08ae13695dce3ff",
+   "op_profile_top": null
+  },
+  {
+   "arm": "profile/0-json_expert_cache_",
+   "load_overrides": {
+    "expert_cache_mib": 2560,
+    "prefetch": true,
+    "speculative_pool": true,
+    "lookahead_layers": 2
+   },
+   "prompt": "Spiega in italiano, in un paragrafo, perch\u00e9 il cielo \u00e8 blu e perch\u00e9 al tramonto ",
+   "max_tokens": 48,
+   "profile_ops": true,
+   "generated_tokens": 48,
+   "decode_tokens_per_second": 5.159,
+   "token_latency_p50_ms": 189.0,
+   "decode_demanded_experts": 15040,
+   "decode_hits": 12302,
+   "decode_misses": 1211,
+   "decode_io_mb_per_token": 235.7,
+   "demand_mb_per_step": 102.6,
+   "speculative_mb_per_step": 133.1,
+   "compute_wait_ms_per_step_per_thread": 60.7,
+   "io_busy_ms_per_token": 143.9,
+   "peak_rss_gib": 5.29,
+   "speculative": null,
+   "token_ids_sha256": "e8289496e6f5353923aed1bacc59c98eebf28004623cb509b51db47b52c1823e",
+   "op_profile_top": [
+    {
+     "op": "MUL_MAT",
+     "type": "q8_0",
+     "ms_per_token": 72.02
+    },
+    {
+     "op": "MUL_MAT_ID",
+     "type": "q5_K",
+     "ms_per_token": 62.95
+    },
+    {
+     "op": "MUL_MAT_ID",
+     "type": "q6_K",
+     "ms_per_token": 24.22
+    },
+    {
+     "op": "ARGSORT",
+     "type": "f32",
+     "ms_per_token": 8.08
+    },
+    {
+     "op": "MUL_MAT",
+     "type": "bf16",
+     "ms_per_token": 5.82
+    },
+    {
+     "op": "GATED_DELTA_NET",
+     "type": "f32",
+     "ms_per_token": 4.24
+    },
+    {
+     "op": "MUL_MAT",
+     "type": "f32",
+     "ms_per_token": 2.79
+    },
+    {
+     "op": "CPY",
+     "type": "f32",
+     "ms_per_token": 2.14
+    }
+   ]
+  }
+ ]
+}

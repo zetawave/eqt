@@ -6,6 +6,9 @@ class ContextOverflowException(val promptTokens: Int, val outputTokens: Int, val
     IllegalStateException("Prompt plus output exceeds context: the message needs $promptTokens input tokens and $outputTokens output tokens, " +
         "but the loaded context holds $contextTokens. Increase the context or use a smaller attachment.")
 
+/** An expert-pack operation stopped by [NativeBridge.packCancel]; what it recorded stays and it can be resumed. */
+class PackCancelledException(message: String) : RuntimeException(message)
+
 object NativeBridge {
     init { System.loadLibrary("eqt_jni") }
     external fun prepare()
@@ -26,4 +29,9 @@ object NativeBridge {
     external fun clusterPair(state: ByteArray, name: ByteArray, uri: ByteArray): ByteArray
     external fun clusterProbe(state: ByteArray, name: ByteArray, peer: ByteArray): ByteArray
     external fun windowFootprint(path: ByteArray, begin: Int, end: Int): ByteArray
+
+    // Expert packs (native/pack_ops.h): one operation at a time, blocking; packCancel is safe from any thread.
+    external fun packRun(operation: ByteArray, model: ByteArray, pack: ByteArray, progress: ByteSink): ByteArray
+    external fun packCancel()
+    external fun packStatus(model: ByteArray, pack: ByteArray): ByteArray
 }

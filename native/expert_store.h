@@ -62,6 +62,10 @@ struct ExpertOptions {
     // The lookahead scores routers from a Q8_0 copy instead of the F32 tensor: about a quarter of the bytes for
     // the predictor thread, which usually runs on a small core. Only speculative reads depend on it.
     bool lookahead_router_q8 = false;
+    // Decode: layer 0 is predicted from the embedding rows of the tokens about to be evaluated (hint_tokens), as
+    // the hyper-connection streams start as copies of the embedding; layer 0's attention is skipped. Only
+    // speculative reads depend on it.
+    bool embedding_lookahead = false;
     // Hyper-connection lookahead: apply the mixer's low-rank gate (two Q8_0 GEMVs per layer) or average the normed
     // streams without it, which costs only the router product.
     bool lookahead_gate = true;
@@ -179,6 +183,9 @@ class ExpertStore {
     void set_cache_routing(int keep, int max_rank);
     static constexpr int max_cache_routing_rank = 64;
     void begin_request();
+    // Decode thread, before a single-token or verification batch is evaluated: reads ahead layer 0's experts
+    // predicted from the tokens' embedding rows (embedding_lookahead).
+    void hint_tokens(const int32_t *tokens, int count);
     // Decode-phase evaluations (single tokens, speculative verification, MTP drafting) feed decode_* counters.
     void set_decode_phase(bool decode);
     // More cache while decoding: compute-buffer memory a prompt needs and decoding leaves untouched (the engine
@@ -254,6 +261,7 @@ class ExpertStore {
         std::vector<int> prediction;
         std::vector<uint8_t> prediction_rank; // best rank of each predicted expert over the batch rows
         bool prediction_valid = false;
+        int prediction_rows = 1, early_rows = 1; // rows the prediction was scored from (verification batches)
         std::vector<int> early_prediction; // two layers ahead (lookahead_layers = 2)
         std::vector<uint8_t> early_rank;
         bool early_valid = false;
@@ -302,6 +310,9 @@ class ExpertStore {
         uint64_t rank_predicted[16] = {}, rank_correct[16] = {};
         uint64_t early_rank_predicted[16] = {}, early_rank_correct[16] = {}, early_prefetch_issued = 0;
         uint64_t late_rank_predicted[16] = {}, late_rank_correct[16] = {};
+        static constexpr int layer_counters = 64; // decode counters per layer index (MTP blocks included)
+        uint64_t layer_demanded[layer_counters] = {}, layer_misses[layer_counters] = {}, layer_inflight[layer_counters] = {};
+        uint64_t layer_predicted[layer_counters] = {}, layer_predicted_correct[layer_counters] = {};
         double late_ms = 0;
         double demand_queue_ms = 0, demand_read_ms = 0;
         uint64_t decode_demand_jobs = 0, promoted_reads = 0, confirmed_reads = 0, cancelled_prefetches = 0;
@@ -363,7 +374,7 @@ class ExpertStore {
     void score(Layer &target, const float *rows, int64_t count_rows, size_t row_bytes, bool gate,
                std::vector<int> &prediction, std::vector<uint8_t> &ranks);
     void issue_reads_ahead(Layer &layer, const std::vector<int> &prediction, const std::vector<uint8_t> &ranks, int limit,
-                           bool early);
+                           bool early, int rows = 1);
     // Floats per lookahead input row for the layer whose experts are predicted (all streams with a mixer).
     static size_t lookahead_width(const Layer &layer);
     // The router input of `layer` computed from one row of residual streams.
@@ -468,6 +479,8 @@ private:
     std::unique_ptr<uint8_t[]> zero_bank_; // one expert of zeros in every bank's layout
     std::vector<float> remote_input_, remote_logits_;
     std::vector<int> hint_;
+    mutable const ggml_tensor *token_embd_ = nullptr; // the mapped token embedding, for embedding_lookahead
+    std::vector<float> hint_rows_;
     std::vector<uint8_t> hint_ranks_;
     // A row's selection was handed to remote_: marks its remote experts as zeros and dispatches them.
     bool dispatch_remote(int layer, const ggml_tensor *selection, const int32_t *experts);

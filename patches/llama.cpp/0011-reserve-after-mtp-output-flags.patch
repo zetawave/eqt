@@ -1,0 +1,15 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1232,6 +1232,11 @@
+ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
+ 
++    // These flags change the graph's outputs and node order; the allocator matches a graph to its reservation
++    // by node and leaf counts only, so a graph reordered without a new reservation reuses wrong allocations.
++    if (cparams.embeddings_nextn != value || cparams.embeddings_nextn_masked != masked) {
++        sched_need_reserve = true;
++    }
+     cparams.embeddings_nextn        = value;
+     cparams.embeddings_nextn_masked = masked;
+ }

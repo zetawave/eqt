@@ -53,6 +53,16 @@
         "file": "patches/llama.cpp/0010-qwen4exp-merged-projections-and-qwen4-tokenizer.patch",
         "sha256": "5e019f10bc2b445323118b7cdf6d6fb8b72b8405e7b84da78156aa7510134e3f",
         "purpose": "qwen4exp: merged [hc_down|hc_inject], [qkv|gate] and [beta|alpha] projections (Qwen4-35B-A3B) loaded when present and split after one product, separate weights otherwise (outputs bitwise equal to the separate form); the 'qwen4' pre-tokenizer (Qwen3.5 rules, ignore_merges); 40-layer model type"
+      },
+      {
+        "file": "patches/llama.cpp/0011-reserve-after-mtp-output-flags.patch",
+        "sha256": "f7e2958e7094106a54aecabf845d2ff5a44143df16979db0b44395e56084ae50",
+        "purpose": "llama_set_embeddings_nextn schedules a new graph reservation when its flags change. The MTP head's masked output reorders the graph without changing its node and leaf counts, so the allocator reused the reservation's leaf allocations for other tensors (Qwen4-35B-A3B: invalid out_ids buffer, crash on the first MTP batch)"
+      },
+      {
+        "file": "patches/llama.cpp/0012-neon-bf16-dot.patch",
+        "sha256": "5f87e0c8acff8b35b21b8dc95f3c3ec585fd58212c69c426d84670dcb3cc6095",
+        "purpose": "AArch64 NEON path for ggml_vec_dot_bf16, which had none and ran the scalar loop (Qwen4 BF16 PLE and sparse-attention projections). bf16 products are exact in fp32 and are summed in double like the scalar loop; only the order of the double additions differs."
       }
     ]
   },

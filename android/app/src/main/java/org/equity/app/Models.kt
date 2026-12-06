@@ -18,6 +18,7 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import org.json.JSONArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -70,6 +71,8 @@ data class StreamProfile(
     val computeMiBPer512: Int = 512,
     /** Engine load options measured for this model, applied over the streamed defaults. */
     val tuning: Map<String, Any> = emptyMap(),
+    /** Options for a load on this phone alone: a linked device holds a window of the layers and no MTP head. */
+    val localTuning: Map<String, Any> = emptyMap(),
     /**
      * Expert cache the model needs for its measured speed; the automatic context window takes only memory beyond it
      * (Flash-Next: 1,792 MiB in D032; the 35B builds: 2 GiB, D024).
@@ -264,7 +267,7 @@ object Catalog {
         ),
         // Qwen4 35B-A3B (qwen4exp like Flash-Next, with merged projections and one MTP block) in Unsloth's UD-Q5_K_XL
         // build: two gguf-split shards, the second only the n-gram table (Q5_1), merged as for Flash-Next
-        // (configs/qwen4-35b-model.json). Figures from the file's tensor list, not yet measured on a phone.
+        // (configs/qwen4-35b-model.json). Memory figures from the file's tensor list; speeds measured on the Galaxy.
         CatalogModel(
             id = "qwen4-35b-a3b-ud-q5kxl", name = "Qwen4 35B-A3B · Q5_K_XL",
             taglineRes = R.string.model_tagline_qwen4_35b_q5,
@@ -272,18 +275,26 @@ object Catalog {
             repository = "unsloth/Qwen4-35B-A3B-GGUF", revision = "85a51187d937d87d799be9a10fa30732ee31432c",
             file = "Qwen4-35B-A3B-UD-Q5_K_XL.gguf", sizeBytes = 43_198_980_768L,
             sha256 = QWEN4_35B_Q5_SHA256,
-            // Shared weights 2,442 MiB (Q8_0/Q6_K; token embedding mapped), DeltaNet state about 65 MiB.
-            license = "Apache-2.0", streamed = true, residentMiB = 2560, contextMiBPer1k = 25, trainedContext = 1_048_576,
+            // Shared weights 2,442 MiB (Q8_0/Q6_K; token embedding mapped), DeltaNet state about 65 MiB, plus 320 MiB
+            // for the MTP head's context (peak RSS 0.22-0.31 GiB above plain decoding at 4,096 tokens, Galaxy).
+            license = "Apache-2.0", streamed = true, residentMiB = 2880, contextMiBPer1k = 25, trainedContext = 1_048_576,
             // Ten QSA layers with 2 KV heads of 256: 20 KiB per token of keys and values on storage, indexer rows in memory.
             kvStorageMiBPer1k = 20, kvMemoryMiBPer1k = 5,
             projector = qwen4_35bProjector, badge = "35B",
             // 256 experts, top-8: 562-630 MiB of routed experts per layer. Compute buffers not yet measured; Flash-Next's
-            // figure is the bound. Load options carried over from Flash-Next (same architecture, exact), not yet
-            // measured on this model.
+            // figure is the bound. Load options carried over from Flash-Next (same architecture, exact).
+            // On this phone alone, greedy answers draft one token with the model's MTP head and verify it (identical
+            // tokens up to batch-shape rounding): 4.65-5.21 -> 5.09-5.23 tokens/s at 2,560 MiB, 64-token Italian
+            // answers on the Galaxy. Giving the MTP layer (index 40, its experts also used by drafting) three times a
+            // layer's share of the cache: 5.49 -> 6.02; with the expert pack 6.17-6.24, and
+            // 6.33-6.49 with the head run once per step and NEON BF16 products (2026-12-05/06, single runs).
             stream = StreamProfile(layerExpertsMiB = 630, experts = 256, expertsUsed = 8, computeMiBPer512 = 540,
                 tuning = mapOf("prefill_prefetch_min_coverage" to 0.9, "speculative_pool" to true,
                     "lookahead_layers" to 2, "lookahead2_count" to 4, "read_priority" to true, "prefetch_inflight" to 2,
-                    "expert_pack_split" to 2, "lookahead_router_q8" to true), speedCacheMiB = 2048),
+                    "expert_pack_split" to 2, "lookahead_router_q8" to true),
+                localTuning = mapOf("mtp" to true, "draft_max" to 1,
+                    "expert_layer_weights" to JSONArray(List(40) { 1.0 } + 3.0)),
+                speedCacheMiB = 2560),
             parts = listOf(
                 ArtifactPart("UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640L),
                 ArtifactPart("UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf", 15_360_344_256L),
@@ -358,10 +369,12 @@ object Downloads {
     fun delete(context: Context, artifact: Artifact, done: () -> Unit) {
         val app = context.applicationContext
         val manager = WorkManager.getInstance(app)
-        manager.cancelUniqueWork(name(artifact))
+        // An expert-pack operation writes into the same folder.
+        val works = listOf(name(artifact), Packs.workName(artifact.id))
+        works.forEach { manager.cancelUniqueWork(it) }
         Thread {
             runCatching {
-                while (manager.getWorkInfosForUniqueWork(name(artifact)).get().any { !it.state.isFinished }) Thread.sleep(100)
+                while (works.any { work -> manager.getWorkInfosForUniqueWork(work).get().any { !it.state.isFinished } }) Thread.sleep(100)
             }
             ModelFiles.delete(app, artifact)
             done()

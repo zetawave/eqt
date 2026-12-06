@@ -1,5 +1,63 @@
 # Progress — 2026-10-06
 
+## Qwen4 35B-A3B (UD-Q5_K_XL): MTP to 6.3–6.5 tokens/s, expert pack, where the time goes — 2026-12-06
+
+- **Galaxy, 64-token Italian answer, single runs** (record: `results/2026-12-05/galaxy/qwen4-35b-first-speed.json` was day one; today `results/2026-12-06/galaxy/qwen4-35b-mtp-pack.json`; drift about 10%):
+  - The lookahead now reads every row's best candidates first: `score()` keeps the per-row union in rank order. The speculative pool cap scales with the rows predicted. Plain 4.84; MTP k=1 5.49, with MTP misses down from 61–71 to 52.8 per step.
+  - The MTP layer (index 40) gets three times a layer's share of the cache (`expert_layer_weights`), because drafting and verification both use its experts. Result: 6.02, and layer-40 misses fall from 6.9 to 3.1 per step.
+  - Rejected settings: `prefetch_inflight` 4 (5.82); k=2 (4.86); `draft_p_min` 0.4 (5.56); k=2 with `draft_p_min` 0.6 (5.23).
+  - Expert pack (`eqt-pack move` on the phone: 41 layers, 24.8 GB, 169 s): 6.24 and 6.17 tokens/s, against 6.02 without the pack. The difference is within drift. Every MTP k=1 run has the same token ids.
+  - Making layer 0, or layers 0 and 1, fully resident (weight 11, 562 MiB each) cut layer-0 misses from 6.3 to 0.9 per step and layer-1 misses from 3.7 to 0.7. The step did not get faster: 5.92 tokens/s at 3,150 MiB. At 3,800 MiB, 4.29, with every phase slower (memory pressure or heat; not attributed). Those misses are not on the critical path.
+  - An embedding-based prediction for layer 0 (`embedding_lookahead`, opt-in, default off) was 18% precise on the host: misses fell from 3.1 to 2.2 but cost 6.6 wasted reads per token. Rejected.
+- **Where a step's 293 ms go** (MTP k=1 + pack, op profile; per generated token, 1.83 tokens per step):
+  - Breakdown: 50.9 ms Q5_K expert products, 50.8 Q8_0 dense products, 22.6 Q6_K expert products, 7.8 ARGSORT, 6.8 BF16 products, 3.8 DeltaNet. The remaining ~20 ms is small ops.
+  - Expert products include the read waits: about 50 ms per token summed over threads ÷ 6, not exposed wall time.
+  - Storage is busy 115 ms per token (71% of decoding) at about 2.2 GB/s, reading 257 MB per token, of which 61% is speculative.
+  - Non-expert weights are 2,290 MiB Q8_0, read once per step: attention/QKV-gate 765, LM head 515, `ssm_out` 255, `attn_q` 170, hyper-connection projections 342.
+  - **Arithmetic, not a measurement:** compute excluding waits is about 205 ms per step, so about 8.9 tokens/s even with no read waits at all. 8–10 tokens/s needs nearly all waits removed *and* cheaper compute.
+- **Single head pass + patch 0012 on the Galaxy** (same request, pack, MTP k=1, layer-40 weight 3):
+  - 6.33, 6.49 and 6.39 tokens/s (the last profiled), against 6.24 and 6.17 before.
+  - Step 281–289 ms against 293–297. Same token ids and the same 29/34 acceptance.
+  - BF16 products went from 6.77 to 3.12 ms per token. `bf16dot` on the phone: the NEON path is bitwise equal to the scalar loop on 100,000 random rows, at 10.8 against 3.2 GB/s on one thread.
+- **ARGSORT is the split gap.** The op profile counts the gap across a graph split (store callback plus relaunch) on the split's last node, the router's argsort: 8.4 ms per token.
+  - About 9 ms per step of it is the decode thread waiting for the predictor. The predictor spends about 3.1 ms of CPU per layer, about 127 ms per step, on helper threads beside the compute threads.
+  - `topk_in_graph` handles only single-row selections, so not MTP steps.
+  - Lighter predictors were slower: `lookahead_gate` false 5.44 (more reads, 276 MB per token); `lookahead_layers` 1 5.78; their control 5.94 in the same warmer stretch.
+- **Engine changes, first checked on the host:**
+  - **MTP head once per step.** Drafting already computed the head's row for `last` at `past` with `pending_h`, then removed it, and the verify-side pass recomputed the same row. That row now stays. The accepted drafts' rows (paired with `verify_h[i-1]`, as before) ride with the next draft run, so a step runs the head once instead of twice. Host: identical 48 tokens and identical acceptance (21/26). Layer-40 expert demand fell from 571 to 337. Draft plus head time fell from 1,751 to 1,610 ms. Phone: above.
+  - **Patch 0012, NEON `ggml_vec_dot_bf16`.** ggml had no AArch64 path, so Qwen4's BF16 PLE and sparse-attention projections ran the scalar loop (about 10 GB/s against 33 for Q8_0). bf16 products are exact in fp32 and are summed in double like the scalar loop; only the order of the double additions differs. Builds for every Android CPU variant.
+  - Per-layer decode counters (`decode_by_layer`: demanded, misses, in-flight hits, predicted, predicted correct).
+- **App:** the Qwen4 catalog entry turns on MTP k=1 and the MTP-layer weight for loads on this phone alone (`localTuning`; linked devices hold windows and no head). `residentMiB` grows by 320 for the head's context (peak RSS +0.22–0.31 GiB measured). `speedCacheMiB` is 2,560. The app auto-detects the pack. APK not installed or measured in the app.
+- **Checks:** `bootstrap.ps1` verifies 12 patches. Host `verify_streaming.py` passes 80/80 with the single head pass, including the MTP k=2 and k=4 fixtures. The app's Kotlin compiles.
+- **A reduced-vocabulary draft head is not a prefix of the vocabulary:** the Italian answer uses ids up to 240,448 (Qwen ids are not frequency-ordered). It would need a measured frequency table. Not built.
+- **Next, in order:**
+  1. A cheaper predictor with the same precision: the scoring itself, not fewer predictions, which cost more reads.
+  2. Less wasted speculation: 61% of the bytes, with storage 71% busy.
+  3. The 2,290 MiB of Q8_0 non-expert weights per step bound compute: about 205 ms per step without waits, about 8.9 tokens/s at 1.83 tokens per step (arithmetic).
+
+## Qwen4 35B-A3B (UD-Q5_K_XL): first phone speed, MTP fixed — 2026-12-05
+
+- **Galaxy, short CLI runs** (record: `results/2026-12-05/galaxy/qwen4-35b-first-speed.json`; one load per run, drift about 10%):
+  - Plain decoding with the catalog options: 4.65–5.21 tokens/s in a 64-token Italian answer; 3.82 in a 256-token code answer (thermal status 1).
+  - Expert locality is high: 80–83% decode hits at a 2,048–2,560 MiB cache (75% in the code answer). A 3,072 MiB cache was not faster (4.72).
+  - Short answer, per token (op profile, 2,560 MiB): 72 ms dense Q8_0 products (about 33 GB/s), 87 ms expert products including about 60 ms waiting for reads, 8 ms ARGSORT, 6 ms BF16 products, 4 ms DeltaNet. Reads were 230 MB/token, of which 133 MB speculative; storage was busy 142–146 ms/token.
+  - Code answer: 338 MB/token (190 speculative, about 40 wasted predictions per token), storage busy 212 ms/token. Decoding is storage-bound.
+  - Turning prefetch off, a one-layer lookahead and `topk_in_graph` stayed within drift (4.16–4.34 in a warmer stretch).
+  - Kernel column scaling (6 threads): Q8_0 costs 1.04× for two columns and 1.28× for three; Q5_K costs 1.30×, Q6_K 1.23×.
+- **MTP.** The first MTP batch crashed (phone and host). `llama_set_embeddings_nextn` changed the MTP graph's order without a new reservation, so the allocator gave `out_ids` an invalid buffer. Patch 0011 schedules a reservation when those flags change.
+  - On the phone, k=1 accepts 85% of drafts (1.83 tokens/step), but runs at 5.09–5.23 tokens/s, the same as plain. A step demands 1.52× the experts of a plain token but misses 2.4× as many (61 against 25). It waits 125 ms on reads, and drafting plus the head's catch-up take 45 ms.
+  - k=2 accepts 59% and is slower (3.94).
+  - MTP and plain token ids differ through batch-shape rounding (host: "diffusione" against "scattering" at the same position). There is no bitwise or quality claim.
+- **Host.** The n-gram table could not be mapped on Windows. The placeholder split assumed `VirtualQuery`'s BaseAddress is the placeholder start; it is the queried page. It now cuts the range from `AllocationBase`. The real model now loads on the host.
+- **Checks:** `bootstrap.ps1` verifies 11 patches. `verify_streaming.py` on the host passes 80/80, including the five MTP fixture cases.
+- **Where 8–10 tokens/s stands:** storage bytes per token, not compute, set the limit at this quantization. Even with full overlap, 230 MB/token at the measured read rate caps short answers near 7 tokens/s. MTP pays only if a verification step reads about what its tokens read separately.
+- **Next, in order:**
+  1. Prefetch for both rows of an MTP step.
+  2. An expert pack for Qwen4: one contiguous 2.3 MB read per expert instead of three 0.7–0.86 MB slices.
+  3. Less wasted speculation.
+  4. A reduced-vocabulary draft head; verification stays on the full vocabulary.
+- No app default, catalog entry or installed APK changed.
+
 ## Qwen4 35B-A3B (UD-Q5_K_XL): engine support and catalog entry — 2026-12-04
 
 - **Model (from the pinned header, `configs/qwen4-35b-model.json`).** `qwen4exp` like Flash-Next: 40 layers plus one MTP block, 256 experts with 8 per token plus a shared expert, Gated DeltaNet with QSA every fourth layer, four hyper-connection streams, a 20.5B-parameter n-gram table (PLE, layer 1, rows of 128) and a 1M-token trained context. Unsloth's UD-Q5_K_XL: routed experts Q5_K/Q6_K (23.1 GiB, 562–630 MiB per layer), shared weights Q8_0/Q6_K (2.44 GiB), n-gram table Q5_1 (15.4 GB, its own shard). The artifact is the gguf-split merge of the two shards, 43,198,980,768 bytes.

@@ -1,8 +1,11 @@
 #include "cluster.h"
 #include "engine.h"
+#include "pack_ops.h"
 #include "steering.h"
 #include <jni.h>
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -103,6 +106,10 @@ std::shared_ptr<eqt::cluster::RemotePipeline> loading;
 std::mutex node_mutex;
 std::unique_ptr<eqt::cluster::NodeServer> node;
 std::unique_ptr<Sink> node_events;
+
+// Expert-pack operations run one at a time; packCancel reaches the running one from any thread.
+std::mutex pack_mutex;
+std::atomic<bool> pack_cancel{false};
 
 eqt::cluster::Identity identity_in(const std::string &state) {
     return eqt::cluster::Identity::load_or_create((std::filesystem::path(state) / "identity.key").string());
@@ -331,6 +338,72 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_org_equity_app_NativeBridge_windowF
                                                                                          jint begin, jint end) {
     try {
         return bytes(env, eqt::window_footprint(utf8(env, path), begin, end).dump());
+    } catch (const std::exception &e) {
+        if (!env->ExceptionCheck()) {
+            error(env, e);
+        }
+        return nullptr;
+    }
+}
+
+// Runs an expert-pack operation (build, move, unpack, verify, sha256; native/pack_ops.h) on the calling thread and
+// returns its JSON. Progress reaches `progress` as {"done", "total", "layers_done", "layers"} at most four times a
+// second and at every finished layer. A cancelled operation throws org.equity.app.PackCancelledException.
+extern "C" JNIEXPORT jbyteArray JNICALL Java_org_equity_app_NativeBridge_packRun(JNIEnv *env, jobject, jbyteArray operation,
+                                                                                 jbyteArray model, jbyteArray pack, jobject progress) {
+    try {
+        std::lock_guard lock(pack_mutex);
+        pack_cancel.store(false);
+        const std::string name = utf8(env, operation), model_path = utf8(env, model), pack_path = utf8(env, pack);
+        Sink sink(env, progress);
+        auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        int last_layers = -1;
+        eqt::PackControl control;
+        control.cancel = &pack_cancel;
+        control.progress = [&](const eqt::PackProgress &state) {
+            const auto now = std::chrono::steady_clock::now();
+            if (state.layers_done == last_layers && now - last < std::chrono::milliseconds(250)) {
+                return;
+            }
+            last = now;
+            last_layers = state.layers_done;
+            sink.send(eqt::Json{{"done", state.done_bytes}, {"total", state.total_bytes}, {"layers_done", state.layers_done},
+                                {"layers", state.layers}}.dump());
+        };
+        std::string result;
+        if (name == "build") {
+            result = eqt::pack_build(model_path, pack_path, control);
+        } else if (name == "move") {
+            result = eqt::pack_move(model_path, pack_path, control);
+        } else if (name == "unpack") {
+            result = eqt::pack_unpack(model_path, pack_path, control);
+        } else if (name == "verify") {
+            result = eqt::pack_verify(model_path, pack_path, control);
+        } else if (name == "sha256") {
+            result = eqt::pack_sha256(model_path, pack_path, control);
+        } else {
+            throw std::invalid_argument("Unknown expert pack operation: " + name);
+        }
+        return bytes(env, result);
+    } catch (const eqt::PackCancelled &e) {
+        if (!env->ExceptionCheck()) {
+            env->ThrowNew(env->FindClass("org/equity/app/PackCancelledException"), e.what());
+        }
+        return nullptr;
+    } catch (const std::exception &e) {
+        if (!env->ExceptionCheck()) {
+            error(env, e);
+        }
+        return nullptr;
+    }
+}
+extern "C" JNIEXPORT void JNICALL Java_org_equity_app_NativeBridge_packCancel(JNIEnv *, jobject) {
+    pack_cancel.store(true);
+}
+extern "C" JNIEXPORT jbyteArray JNICALL Java_org_equity_app_NativeBridge_packStatus(JNIEnv *env, jobject, jbyteArray model,
+                                                                                    jbyteArray pack) {
+    try {
+        return bytes(env, eqt::pack_status(utf8(env, model), utf8(env, pack)));
     } catch (const std::exception &e) {
         if (!env->ExceptionCheck()) {
             error(env, e);

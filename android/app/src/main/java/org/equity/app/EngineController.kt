@@ -333,6 +333,11 @@ object EngineController {
             update { it.copy(error = strings.getString(R.string.this_phone_is_shared)) }
             return
         }
+        // Its experts are moving between the file and its pack: the file is incomplete until that ends.
+        if (Packs.isActive(model.id) || Packs.interrupted(app, model)) {
+            update { it.copy(error = strings.getString(R.string.pack_finish_first_1_s, model.name)) }
+            return
+        }
         startLoad(app, model.id, model.name)
         task {
             guardLoad {
@@ -340,6 +345,7 @@ object EngineController {
                 closeDescriptor()
                 val path = ModelFiles.final(app, model.artifact)
                 require(ModelFiles.installed(app, model.artifact)) { strings.getString(R.string.value_1_s_is_not_downloaded, model.name) }
+                require(!Packs.isActive(model.id) && !Packs.interrupted(app, model)) { strings.getString(R.string.pack_finish_first_1_s, model.name) }
                 val projector = model.projector?.takeIf { ModelFiles.installed(app, it) }
                 val visionMiB = projector?.let { (it.sizeBytes shr 20).toInt() + VISION_WORK_MIB } ?: 0
                 loadSource(app, ModelSource(path.absolutePath, model.sha256, model.streamed, model.residentMiB,
@@ -614,6 +620,7 @@ object EngineController {
         // `eqt-pack move` the model file has no experts of its own and the engine refuses it without the pack.
         if (source.streamed) {
             File(source.path.removeSuffix(".gguf") + ".eqtpack").takeIf { it.isFile }?.let { options.put("expert_pack", it.path) }
+            source.stream.localTuning.forEach { (key, value) -> options.put(key, value) }
         }
         val note = if (source.projectorPath != null && withVision == null) strings.getString(R.string.images_off_not_enough_free_memory) else null
         loadNative(source.path, options, source.hash, note, growing)
@@ -793,6 +800,16 @@ object EngineController {
             closeDescriptor()
             update { EngineState(status = strings.getString(R.string.model_unloaded), lastModelId = it.lastModelId) }
         }
+    }
+
+    /**
+     * Releases [modelId] before its file changes (expert pack): stops an answer, unloads, and returns once every task
+     * queued before it has finished. Blocking; not on the main thread. Loads of the model are refused meanwhile
+     * ([Packs.isActive]).
+     */
+    fun release(modelId: String) {
+        if (flow.value.modelId == modelId && flow.value.phase != Phase.Empty) unload()
+        worker.submit {}.get()
     }
 
     /** Cancels loading or generation; safe from any thread. */

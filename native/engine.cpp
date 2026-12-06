@@ -1214,6 +1214,7 @@ Json Engine::load(const std::string &path, const Json &options, const Emit &prog
         expert_options.topk_in_graph = options.value("topk_in_graph", false);
         expert_options.direct_io = options.value("direct_io", false);
         expert_options.prefetch = options.value("prefetch", false);
+        expert_options.embedding_lookahead = options.value("embedding_lookahead", false);
         expert_options.prefetch_extra = integer(options, "prefetch_extra", 0, 0, 32);
         expert_options.lookahead_gate = options.value("lookahead_gate", true);
         expert_options.lookahead_late = integer(options, "lookahead_late", 0, 0, 1);
@@ -2178,6 +2179,9 @@ Json Engine::generate(const Json &request, const Emit &emit) {
     Pipeline::Output remote;
     double pipeline_ms = 0;
     auto evaluate = [&](const llama_token *ids, int length, int position) {
+        if (s.store) {
+            s.store->hint_tokens(ids, length);
+        }
         llama_batch_ext_clear(s.batch.get());
         for (int i = 0; i < length; ++i) {
             add(s.batch.get(), ids[i], position + i, !pipeline && i == length - 1);
@@ -2219,18 +2223,32 @@ Json Engine::generate(const Json &request, const Emit &emit) {
         mtp_ms += milliseconds(begin);
         return ok;
     };
-    // Greedy autoregressive drafting on the MTP head; its own entries are removed before verification.
+    // Accepted drafts of the last verification whose MTP rows are not in the draft memory yet. Their rows pair
+    // input i with the target hidden state verify_h[i - 1], exactly as mtp_process would; the next draft run
+    // carries them, so a decoding step runs the MTP head once.
+    std::vector<llama_token> deferred;
+    int deferred_position = 0;
+    // Greedy autoregressive drafting on the MTP head. The row of `token` at `position` pairs it with pending_h,
+    // the same input the old verify-side pass recomputed, so it stays in the draft memory; rows of the drafted
+    // continuation are removed before verification. limit 0 only stores the rows.
     auto draft_tokens = [&](llama_token token, int position, int limit, std::vector<llama_token> &out) {
         const auto begin = Clock::now();
         out.clear();
         std::copy(s.pending_h.begin(), s.pending_h.end(), s.draft_h.begin());
         const int vocab_size = llama_vocab_n_tokens(vocab);
         bool ok = true;
-        for (int i = 0; i < limit; ++i) {
+        for (int i = 0; i < std::max(limit, 1); ++i) {
             llama_batch_ext_clear(s.draft_batch.get());
-            const int idx = add(s.draft_batch.get(), token, position + i, true);
+            if (i == 0) {
+                for (size_t d = 0; d < deferred.size(); ++d) {
+                    const int row = add(s.draft_batch.get(), deferred[d], deferred_position + static_cast<int>(d), false);
+                    llama_batch_ext_set_embd_token(s.draft_batch.get(), row, {s.verify_h.data() + d * s.n_embd, 1, s.n_embd});
+                }
+            }
+            const int idx = add(s.draft_batch.get(), token, position + i, limit > 0);
             llama_batch_ext_set_embd_token(s.draft_batch.get(), idx, {s.draft_h.data(), 1, s.n_embd});
-            if (!(ok = run(s.draft.get(), s.draft_batch.get()))) {
+            ok = run(s.draft.get(), s.draft_batch.get());
+            if (!ok || limit == 0) {
                 break;
             }
             const float *logits = llama_get_logits_ith(s.draft.get(), idx);
@@ -2249,7 +2267,8 @@ Json Engine::generate(const Json &request, const Emit &emit) {
             std::copy(h, h + s.n_embd, s.draft_h.begin());
             token = best;
         }
-        llama_memory_seq_rm(llama_get_memory(s.draft.get()), 0, position, -1);
+        deferred.clear();
+        llama_memory_seq_rm(llama_get_memory(s.draft.get()), 0, position + 1, -1);
         draft_ms += milliseconds(begin);
         return ok;
     };
@@ -2677,7 +2696,7 @@ Json Engine::generate(const Json &request, const Emit &emit) {
             }
             const int room = limit - static_cast<int>(generated.size());
             draft.clear();
-            if (room > 1 && !draft_tokens(last, past, std::min(s.draft_max, room - 1), draft)) {
+            if (!draft_tokens(last, past, room > 1 ? std::min(s.draft_max, room - 1) : 0, draft)) {
                 reason = "cancelled";
                 break;
             }
@@ -2687,11 +2706,18 @@ Json Engine::generate(const Json &request, const Emit &emit) {
             for (size_t i = 0; i < inputs.size(); ++i) {
                 add(s.batch.get(), inputs[i], past + static_cast<int>(i), true);
             }
-            if (!run(s.context.get(), s.batch.get()) ||
-                !mtp_process(inputs.data(), static_cast<int>(inputs.size()), past)) {
+            if (s.store) {
+                s.store->hint_tokens(inputs.data(), static_cast<int>(inputs.size()));
+            }
+            if (!run(s.context.get(), s.batch.get())) {
                 reason = "cancelled";
                 break;
             }
+            const float *verify_h = llama_get_embeddings_nextn(s.context.get());
+            if (!verify_h) {
+                throw std::runtime_error("Target produced no MTP hidden states");
+            }
+            s.verify_h.assign(verify_h, verify_h + inputs.size() * s.n_embd);
             if (capture && first_logits.is_null()) {
                 const float *logits = llama_get_logits_ith(s.context.get(), 0);
                 first_logits = std::vector<float>(logits, logits + llama_vocab_n_tokens(vocab));
@@ -2713,6 +2739,8 @@ Json Engine::generate(const Json &request, const Emit &emit) {
             accepted_total += accepted;
             std::copy(s.verify_h.begin() + accepted * s.n_embd, s.verify_h.begin() + (accepted + 1) * s.n_embd,
                       s.pending_h.begin());
+            deferred.assign(inputs.begin() + 1, inputs.begin() + 1 + accepted);
+            deferred_position = past + 1;
             past += accepted + 1;
             if (!llama_memory_seq_rm(llama_get_memory(s.context.get()), 0, past, -1)) {
                 throw std::runtime_error("Target memory cannot roll back rejected draft tokens");
